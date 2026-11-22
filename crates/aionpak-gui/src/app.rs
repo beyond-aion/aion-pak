@@ -238,8 +238,9 @@ pub struct Shell {
 	items: Vec<Item>,
 	/// The column the archive table is sorted by, and whether downwards; `None` keeps the archive's order.
 	sort: Option<(Col, bool)>,
-	/// A row the arrow keys moved to, scrolled into view on the next frame.
-	scroll_to: Option<usize>,
+	/// A row to scroll into view on the next frame: one the arrow keys moved to, just enough to show it, or one
+	/// revealed from Search or the log, to the middle.
+	scroll_to: Option<(usize, Option<Align>)>,
 	/// The row the details pane is about, and everything selected.
 	focus: Option<RowKey>,
 	selection: BTreeSet<RowKey>,
@@ -1600,7 +1601,7 @@ impl Shell {
 			ctrl: false,
 			shift: false,
 		});
-		self.scroll_to = Some(index);
+		self.scroll_to = Some((index, None));
 	}
 
 	fn apply_workspace(&mut self, ctx: &egui::Context, action: WorkspaceAction) {
@@ -2113,6 +2114,7 @@ impl Shell {
 				ctrl: false,
 				shift: false,
 			});
+			self.scroll_to = Some((position, Some(Align::Center)));
 		}
 		self.section = Section::Browse;
 	}
@@ -3395,7 +3397,7 @@ struct TableView<'a> {
 	/// Showing filter matches from every folder, so names keep their folder.
 	searching: bool,
 	sort: Option<(Col, bool)>,
-	scroll_to: Option<usize>,
+	scroll_to: Option<(usize, Option<Align>)>,
 }
 
 /// Sorts folders among themselves and files among themselves, folders first, the way up staying on top. Ties keep
@@ -3477,8 +3479,8 @@ fn table(ui: &mut egui::Ui, view: &TableView, pick: &mut Option<Pick>, action: &
 	for &col in &cols {
 		builder = builder.column(col.column());
 	}
-	if let Some(row) = view.scroll_to {
-		builder = builder.scroll_to_row(row, None);
+	if let Some((row, align)) = view.scroll_to {
+		builder = builder.scroll_to_row(row, align);
 	}
 	let modifiers = |ctx: &egui::Context| ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
 	builder
