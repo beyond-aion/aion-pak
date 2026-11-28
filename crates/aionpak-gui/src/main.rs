@@ -24,10 +24,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-const COMMANDS: [&str; 10] = [
-	"list", "extract", "pack", "repack", "decode", "encode", "verify", "compare", "optimize", "help",
-];
-
 fn main() -> ExitCode {
 	let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
 	if is_command(&args) {
@@ -74,8 +70,22 @@ fn is_command(args: &[std::ffi::OsString]) -> bool {
 		let arg = arg.to_string_lossy();
 		matches!(arg.as_ref(), "-h" | "--help" | "-V" | "--version")
 			// A file or folder that happens to be called `list` is something to open, not a command.
-			|| (COMMANDS.contains(&arg.as_ref()) && !Path::new(arg.as_ref()).exists())
+			|| (aionpak_cli::command_names().iter().any(|name| name == arg.as_ref())
+				&& !Path::new(arg.as_ref()).exists())
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn every_subcommand_is_a_command() {
+		for name in aionpak_cli::command_names() {
+			let args = [std::ffi::OsString::from("aionpak"), std::ffi::OsString::from(name)];
+			assert!(is_command(&args), "{name} would open the window instead of running");
+		}
+	}
 }
 
 /// The binary is built as a GUI program, so it owns no console. When a command is run from a terminal, borrow the

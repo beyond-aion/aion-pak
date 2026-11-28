@@ -6,7 +6,7 @@ use aionpak_commons::progress::Progress;
 use aionpak_commons::xml::{Encoding, Form};
 use aionpak_commons::{names, optimize, tree};
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use glob::{MatchOptions, Pattern};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -428,6 +428,21 @@ impl PakArgs {
 			}),
 		})
 	}
+}
+
+/// Every subcommand name, for a program that carries this tool (the window program) and has to tell a command
+/// from a path to open. Taken from the parser, so a new subcommand cannot be forgotten there.
+pub fn command_names() -> &'static [String] {
+	static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+		let mut names: Vec<String> = Cli::command()
+			.get_subcommands()
+			.map(|command| command.get_name().to_owned())
+			.collect();
+		// clap adds `help` to a command with subcommands when it is built, after this list was read.
+		names.push("help".to_owned());
+		names
+	});
+	&NAMES
 }
 
 /// Runs the command line with the arguments of a whole process, `args[0]` being the program name.
