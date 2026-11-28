@@ -25,7 +25,9 @@ rayon = "1.12.0"
 
 # musl's allocator serialises the worker threads; Windows and glibc keep the system one, which needs less memory.
 [target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = "0.1.52"
+# The allocator's own Rust crate, built from its C sources in the same repository; released together with the C
+# library, and it knows musl (its TLS model and define). The crates.io `mimalloc` lags at the 2.x C sources.
+mimalloc = { git = "https://github.com/microsoft/mimalloc", tag = "v3.7.1", features = [] }
 
 [build-dependencies]
 winresource = "0.1"
