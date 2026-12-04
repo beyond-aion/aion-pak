@@ -1,0 +1,4 @@
+[env]
+# libdeflate 1.27 includes <stdatomic.h>, which Microsoft's C compiler allows only in C11 mode with its atomics turned
+# on. clang-cl (packaging/windows/build-on-linux.sh) sets its own flags and needs neither.
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11 /experimental:c11atomics"
