@@ -465,7 +465,7 @@ pub fn show(ui: &mut egui::Ui, preview: &Preview, goto: Option<usize>) {
 	match &preview.kind {
 		Kind::Image { texture, note } => {
 			let available = ui.available_width();
-			let natural = texture.size_vec2();
+			let natural = texture.resolution_vec2();
 			// Small icons are shown up to four times larger, so a 32 px texture is not a speck in the pane.
 			let scale = (available / natural.x).min(220.0 / natural.y).min(4.0);
 			let shown = (natural * scale).max(Vec2::splat(1.0));

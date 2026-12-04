@@ -376,7 +376,7 @@ fn visuals(palette: &Palette) -> Visuals {
 	v.extreme_bg_color = if palette.dark { palette.bg } else { palette.surface };
 	// Stripes sit only a little above the surface, so a long table does not look striped.
 	v.faint_bg_color = palette.surface.lerp_to_gamma(palette.surface_hi, 0.45);
-	v.code_bg_color = palette.surface_hi;
+	v.code.bg_color = palette.surface_hi;
 	v.override_text_color = Some(palette.text);
 	v.hyperlink_color = palette.accent;
 	v.warn_fg_color = palette.warning;
