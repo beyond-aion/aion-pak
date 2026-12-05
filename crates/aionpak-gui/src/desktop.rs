@@ -22,6 +22,7 @@ fn data_home() -> Option<PathBuf> {
 fn entry(exe: &Path) -> String {
 	// The Exec key quotes the path, so a folder with spaces (or Cyrillic) still starts.
 	let exe = exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+	// Bump the icon revision when the artwork changes so existing desktop entries refresh it.
 	format!(
 		"[Desktop Entry]\n\
 		 Type=Application\n\
@@ -30,6 +31,7 @@ fn entry(exe: &Path) -> String {
 		 Comment=Browse, extract, pack and check Aion client .pak archives\n\
 		 Exec=\"{exe}\" %f\n\
 		 Icon={APP_ID}\n\
+		 X-AionPak-IconVersion=2\n\
 		 Terminal=false\n\
 		 Categories=Utility;Archiving;\n\
 		 StartupWMClass={APP_ID}\n"

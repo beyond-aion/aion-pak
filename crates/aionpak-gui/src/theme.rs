@@ -667,6 +667,16 @@ fn icon_sample(x: f32, y: f32) -> Option<[f32; 3]> {
 		color = mix(color, [1.0, 1.0, 1.0], 0.12 * (1.0 - y / 0.65).max(0.0));
 	}
 
+	// Measure from the crystal's edges so the halo follows its shape.
+	let edge = if inside(&CRYSTAL, x, y) {
+		0.0
+	} else {
+		(0..CRYSTAL.len())
+			.map(|i| segment_distance(x, y, CRYSTAL[i], CRYSTAL[(i + 1) % CRYSTAL.len()]))
+			.fold(f32::MAX, f32::min)
+	};
+	color = mix(color, c(ICON_CRYSTAL), 0.75 * (-edge / 0.035).exp());
+
 	if BLADES.iter().any(|p| inside(p, x, y)) {
 		color = mix(c(ICON_BLADE_TOP), c(ICON_BLADE_BOTTOM), (y - 0.18) / 0.62);
 	}
@@ -690,6 +700,11 @@ fn inside(poly: &[(f32, f32)], x: f32, y: f32) -> bool {
 		j = i;
 	}
 	result
+}
+
+fn segment_distance(x: f32, y: f32, (ax, ay): (f32, f32), (bx, by): (f32, f32)) -> f32 {
+	let t = (((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / ((bx - ax).powi(2) + (by - ay).powi(2))).clamp(0.0, 1.0);
+	(x - ax - t * (bx - ax)).hypot(y - ay - t * (by - ay))
 }
 
 fn rgb(c: Color32) -> [f32; 3] {
