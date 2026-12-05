@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/icons/aionpak-256.png" width="112" alt="">
+<img src="assets/icons/aionpak-256.png?v=2" width="112" alt="">
 
 # Aion Pak
 
