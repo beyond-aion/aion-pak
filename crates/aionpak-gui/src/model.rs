@@ -116,6 +116,8 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
 	let mut vertices = Vec::new();
 	let mut triangles = Vec::new();
 	let mut meshes = 0;
+	// Repeated or overlapping chunk offsets must not expand a small file into unbounded geometry.
+	let mut remaining = data.len();
 	for (index, tm) in placed {
 		let at = chunks[index].offset + 20;
 		let (Some(vertex_count), Some(face_count)) = (r.u32(at), r.u32(at + 8)) else {
@@ -123,10 +125,16 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
 		};
 		let (vertex_count, face_count) = (vertex_count as usize, face_count as usize);
 		let vertex_at = at + 16;
-		let face_at = vertex_at + vertex_count * 24;
-		if face_at + face_count * 20 > data.len() || vertex_count == 0 {
+		if vertex_count == 0 || vertex_count > data.len().saturating_sub(vertex_at) / 24 {
 			continue;
 		}
+		let face_at = vertex_at + vertex_count * 24;
+		if face_count > (data.len() - face_at) / 20 {
+			continue;
+		}
+		remaining = remaining
+			.checked_sub(vertex_count * 24 + face_count * 20)
+			.ok_or("overlapping mesh data")?;
 		let base = vertices.len() as u32;
 		for v in 0..vertex_count {
 			let p = vertex_at + v * 24;
@@ -141,6 +149,9 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
 				],
 				None => [x, y, z],
 			};
+			if !point.iter().all(|c| c.is_finite()) {
+				return Err("invalid mesh coordinates".into());
+			}
 			vertices.push(point);
 		}
 		for f in 0..face_count {
@@ -157,9 +168,8 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
 	if triangles.is_empty() {
 		return Err("no triangles in this model".into());
 	}
-	let finite = vertices.iter().filter(|v| v.iter().all(|c| c.is_finite()));
 	let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
-	for v in finite {
+	for v in &vertices {
 		for k in 0..3 {
 			low[k] = low[k].min(v[k]);
 			high[k] = high[k].max(v[k]);
@@ -226,6 +236,7 @@ impl Model {
 		let fresh = cache.as_ref().is_some_and(|(v, r, _)| *v == view && *r == rect);
 		if !fresh {
 			let base = if pal.dark { Color32::from_rgb(196, 206, 214) } else { Color32::from_rgb(120, 134, 146) };
+			*cache = None;
 			*cache = Some((view, rect, self.render(view, rect, base)));
 		}
 		if let Some((_, _, shapes)) = cache.as_ref() {
@@ -311,3 +322,30 @@ impl Model {
 
 #[derive(Clone, Copy)]
 struct ViewData(View);
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn rejects_repeated_mesh_data() {
+		// Three chunks claiming the same triangle would need more space than the file contains.
+		let mut data = vec![0; 20 + 4 + 3 * 16 + 36 + 3 * 24 + 20];
+		data[..8].copy_from_slice(SIGNATURE);
+		let mut word = |at: usize, value: u32| data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+		word(8, 0xffff_0000);
+		word(16, 20);
+		word(20, 3);
+		for i in 0..3 {
+			word(24 + i * 16, MESH);
+			word(32 + i * 16, 72);
+		}
+		word(92, 3);
+		word(100, 1);
+		assert_eq!(parse(&data).err().as_deref(), Some("overlapping mesh data"));
+		data[20] = 1;
+		assert!(parse(&data).is_ok());
+		data[108..112].copy_from_slice(&f32::NAN.to_le_bytes());
+		assert_eq!(parse(&data).err().as_deref(), Some("invalid mesh coordinates"));
+	}
+}

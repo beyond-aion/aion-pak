@@ -60,6 +60,14 @@ enum Detected {
 }
 
 pub fn load(ctx: &egui::Context, reader: &PakReader, entry: &Entry, name: &str) -> Preview {
+	// A model also needs vertices, faces, a rotated copy and the draw buffers while being previewed.
+	if model::is_model(name) && entry.size.max(entry.compressed_size) > 128 * 1024 * 1024 {
+		return Preview {
+			kind: Kind::Message("Model too large to preview (128 MiB limit). Extract it to view it separately.".into()),
+			hex: Vec::new(),
+			facts: Vec::new(),
+		};
+	}
 	let data = match reader.read(entry, &mut Codec::new(0)) {
 		Ok(data) => data,
 		Err(err) => {

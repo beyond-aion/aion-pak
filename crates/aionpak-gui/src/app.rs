@@ -436,6 +436,7 @@ impl Shell {
 	}
 
 	fn open_archive(&mut self, ctx: &egui::Context, path: PathBuf) {
+		crate::last_browse(&path, None);
 		self.stop_form_scan();
 		let (sender, receiver) = std::sync::mpsc::channel();
 		let worker_ctx = ctx.clone();
@@ -564,6 +565,7 @@ impl Shell {
 		let archive = self.archive.as_ref()?;
 		let entry = archive.reader.entries().get(index)?;
 		let row = archive.rows.get(index)?;
+		crate::last_browse(&archive.path, Some(&row.name));
 		Some((index, preview::load(ctx, &archive.reader, entry, &row.name)))
 	}
 
@@ -1328,12 +1330,11 @@ impl Shell {
 			Some(RowKey::Entry(index)) => Some(*index),
 			_ => None,
 		};
-		if let Some(index) = focused_entry {
-			if self.preview.as_ref().is_none_or(|(built, _)| *built != index) {
-				self.preview = self.load_preview(ui.ctx(), index);
-			}
-		} else {
+		let wanted = focused_entry.filter(|_| self.details_open && self.selection.len() <= 1);
+		if self.preview.as_ref().map(|(built, _)| *built) != wanted {
+			// Release the previous mesh or texture before decoding its replacement.
 			self.preview = None;
+			self.preview = wanted.and_then(|index| self.load_preview(ui.ctx(), index));
 		}
 		let archive = self.archive.as_ref().expect("checked above");
 
@@ -3409,6 +3410,12 @@ fn sort_items(items: &mut [Item], archive: &Archive, col: Col, descending: bool)
 		Item::Folder(_) => 1,
 		Item::Entry(_) => 2,
 	};
+	// A scan can change a form between comparisons, breaking the total order required by sort_by.
+	let forms: Vec<_> = if col == Col::Form {
+		(0..archive.rows.len()).map(|i| archive.form(i).name()).collect()
+	} else {
+		Vec::new()
+	};
 	let ratio = |size: u64, packed: u64| if size == 0 { 0.0 } else { packed as f64 / size as f64 };
 	let compare = |a: &Item, b: &Item| -> Ordering {
 		match (a, b) {
@@ -3429,7 +3436,7 @@ fn sort_items(items: &mut [Item], archive: &Archive, col: Col, descending: bool)
 					Col::Size => x.size.cmp(&y.size),
 					Col::Packed => x.packed.cmp(&y.packed),
 					Col::Ratio => ratio(x.size as u64, x.packed as u64).total_cmp(&ratio(y.size as u64, y.packed as u64)),
-					Col::Form => archive.form(*i).name().cmp(archive.form(*j).name()),
+					Col::Form => forms[*i].cmp(forms[*j]),
 					Col::Date => x.date.cmp(&y.date),
 					Col::Crc => x.crc.cmp(&y.crc),
 				}

@@ -36,6 +36,7 @@ fn main() -> ExitCode {
 		return aionpak_cli::main_with_args(args);
 	}
 
+	install_panic_log();
 	// Anything else is a path to open: the first argument that is not an option.
 	let path = args
 		.iter()
@@ -62,6 +63,46 @@ fn main() -> ExitCode {
 			ExitCode::from(2)
 		}
 	}
+}
+
+static LAST_BROWSE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn last_browse(path: &Path, entry: Option<&str>) {
+	let name = path.file_name().unwrap_or_default().to_string_lossy();
+	if let Ok(mut last) = LAST_BROWSE.lock() {
+		*last = match entry {
+			Some(entry) => format!("{name} / {entry}"),
+			None => name.into_owned(),
+		};
+	}
+}
+
+/// The Windows GUI has no console, and release builds abort immediately after the hook.
+fn install_panic_log() {
+	let Some(path) = settings::file().map(|file| file.with_file_name("crash.log")) else {
+		return;
+	};
+	let previous = std::panic::take_hook();
+	let started = std::time::Instant::now();
+	std::panic::set_hook(Box::new(move |info| {
+		use std::io::Write;
+		if let Some(dir) = path.parent() {
+			let _ = std::fs::create_dir_all(dir);
+		}
+		if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+			let last = LAST_BROWSE.try_lock().ok();
+			let _ = writeln!(
+				file,
+				"{} Aion Pak {} ({}s) {:?}\nLast Browse: {}\n{info}\n",
+				clock::Stamp::now(),
+				env!("CARGO_PKG_VERSION"),
+				started.elapsed().as_secs(),
+				std::thread::current().name(),
+				last.as_deref().map_or("", String::as_str),
+			);
+		}
+		previous(info);
+	}));
 }
 
 /// A command name or a help flag anywhere on the line means the user wants the CLI, not the window.

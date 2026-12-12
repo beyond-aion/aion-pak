@@ -47,7 +47,7 @@ impl Default for Settings {
 	}
 }
 
-fn file() -> Option<PathBuf> {
+pub fn file() -> Option<PathBuf> {
 	let base = if cfg!(windows) {
 		std::env::var_os("APPDATA").map(PathBuf::from)
 	} else {
