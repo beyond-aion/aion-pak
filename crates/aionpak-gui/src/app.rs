@@ -1597,10 +1597,19 @@ impl Shell {
 					self.contents.show(ui, pal, folder, &mut close)
 				})
 				.inner;
-			if let Some((path, name)) = entry {
-				self.pending_reveal = Some((folder.root.join(&path), name));
-				self.detail_tab = DetailTab::Preview;
-				*action = WorkspaceAction::OpenInFolder(path);
+			match entry {
+				Some(contents::Action::Show(path, name)) => {
+					self.pending_reveal = Some((folder.root.join(&path), name));
+					self.detail_tab = DetailTab::Preview;
+					*action = WorkspaceAction::OpenInFolder(path);
+				}
+				Some(contents::Action::Open(index, mode)) => {
+					if let Err(error) = self.contents.launch(index, mode) {
+						self.log_line(true, error);
+						self.log_open = true;
+					}
+				}
+				None => {}
 			}
 			if close {
 				self.close_pane();
@@ -3639,35 +3648,41 @@ fn table(ui: &mut egui::Ui, view: &TableView, pick: &mut Option<Pick>, action: &
 						if response.double_clicked() {
 							*action = Some(TableAction::Open(index, preferred_mode(archive, index)));
 						}
-						let entry = &archive.rows[index];
-						let executable = open::is_executable(&entry.name);
-						let needs_decode = archive.form(index).needs_decode();
 						response.container_context_menu(|ui| {
-							ui.set_min_width(200.0);
-							if executable {
-								ui.label(
-									RichText::new("Programs are not started from an archive")
-										.size(12.0)
-										.color(theme::pal(ui.ctx()).warning),
-								);
-							} else if ui.button("Open").clicked() {
-								*action = Some(TableAction::Open(index, open::Mode::Raw));
-								ui.close();
-							}
-							if !executable && needs_decode && ui.button("Open as text").clicked() {
-								*action = Some(TableAction::Open(index, open::Mode::Text));
-								ui.close();
-							}
-							ui.separator();
-							if ui.button("Copy path").clicked() {
-								ui.ctx().copy_text(entry.name.clone());
-								ui.close();
+							if let Some(mode) = entry_menu(ui, &archive.rows[index].name, archive.form(index).needs_decode()) {
+								*action = Some(TableAction::Open(index, mode));
 							}
 						});
 					}
 				}
 			});
 		});
+}
+
+fn entry_menu(ui: &mut egui::Ui, name: &str, needs_decode: bool) -> Option<open::Mode> {
+	ui.set_min_width(200.0);
+	if open::is_executable(name) {
+		ui.label(
+			RichText::new("Programs are not started from an archive")
+				.size(12.0)
+				.color(theme::pal(ui.ctx()).warning),
+		);
+	} else {
+		if ui.button("Open").clicked() {
+			ui.close();
+			return Some(open::Mode::Raw);
+		}
+		if needs_decode && ui.button("Open as text").clicked() {
+			ui.close();
+			return Some(open::Mode::Text);
+		}
+	}
+	ui.separator();
+	if ui.button("Copy path").clicked() {
+		ui.ctx().copy_text(name.to_owned());
+		ui.close();
+	}
+	None
 }
 
 /// Compiled and encrypted XML needs decoding before a text editor makes sense of it; everything else is

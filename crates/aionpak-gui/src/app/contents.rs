@@ -1,17 +1,29 @@
-//! Single-click preview of a pak in the folder table. Only read the directory, never the entry data.
+//! Single-click preview of a pak in the folder table. Listing files only reads the directory.
 
-use super::{close_button, files, kind_color};
+use super::{close_button, entry_menu, files, kind_color};
 use crate::browse;
 use crate::folder::FolderView;
 use crate::icons;
+use crate::open;
 use crate::theme::{self, Palette};
 use crate::units::human_bytes;
-use aionpak_commons::pak::PakReader;
+use aionpak_commons::pak::{METHOD_DEFLATE, PakReader};
+use aionpak_commons::xml;
 use egui::{Align, Label, Layout, RichText, Sense, Ui, Vec2};
+use std::cell::OnceCell;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+pub(super) enum Action {
+	Show(PathBuf, String),
+	Open(usize, open::Mode),
+}
+
 struct File {
+	/// Original directory index, independent of sorting and filtering.
+	index: usize,
+	needs_decode: OnceCell<bool>,
 	name: String,
 	key: String,
 	size: u32,
@@ -30,12 +42,14 @@ impl Directory {
 		let mut files = Vec::new();
 		let mut total = 0;
 		let mut nested = false;
-		for entry in reader.entries().iter().filter(|e| !e.is_dir()) {
+		for (index, entry) in reader.entries().iter().enumerate().filter(|(_, e)| !e.is_dir()) {
 			let name = entry.name_lossy().into_owned();
 			let key = name.replace('\\', "/").to_lowercase();
 			nested |= key.contains('/');
 			total += u64::from(entry.size);
 			files.push(File {
+				index,
+				needs_decode: OnceCell::new(),
 				name,
 				key,
 				size: entry.size,
@@ -121,13 +135,16 @@ impl Contents {
 		false
 	}
 
-	pub(super) fn show(
-		&mut self,
-		ui: &mut Ui,
-		pal: &Palette,
-		folder: &FolderView,
-		close: &mut bool,
-	) -> Option<(PathBuf, String)> {
+	pub(super) fn launch(&self, index: usize, mode: open::Mode) -> Result<PathBuf, String> {
+		let Some((path, Ok(dir))) = &self.ready else {
+			return Err("The archive is no longer selected.".into());
+		};
+		let file = &dir.files[index];
+		let reader = file.reader(path)?;
+		open::launch(&reader, &reader.entries()[file.index], &file.name, mode)
+	}
+
+	pub(super) fn show(&mut self, ui: &mut Ui, pal: &Palette, folder: &FolderView, close: &mut bool) -> Option<Action> {
 		let short = ui.available_height() < 200.0 && ui.available_width() > 460.0;
 		ui.spacing_mut().item_spacing.y = if short { 2.0 } else { 5.0 };
 		let count = folder.selection.len();
@@ -186,7 +203,7 @@ impl Contents {
 			return None;
 		};
 
-		let Some((_, result)) = &mut self.ready else {
+		let Some((path, result)) = &mut self.ready else {
 			ui.horizontal(|ui| {
 				ui.spinner();
 				ui.label(theme::note(pal, "Reading file list…"));
@@ -236,10 +253,17 @@ impl Contents {
 		ui.spacing_mut().item_spacing.y = 0.0;
 		scroll.show_rows(ui, height, dir.shown.len(), |ui, range| {
 			for i in range {
-				let file = &dir.files[dir.shown[i]];
-				if file.row(ui, pal, height, paths) {
-					picked = Some((selected.clone(), file.name.clone()));
+				let index = dir.shown[i];
+				let file = &dir.files[index];
+				let response = file.row(ui, pal, height, paths, path);
+				if response.clicked() {
+					picked = Some(Action::Show(selected.clone(), file.name.clone()));
 				}
+				response.container_context_menu(|ui| {
+					if let Some(mode) = entry_menu(ui, &file.name, file.needs_decode(path)) {
+						picked = Some(Action::Open(index, mode));
+					}
+				});
 			}
 		});
 		picked
@@ -263,8 +287,46 @@ fn filter_ui(ui: &mut Ui, pal: &Palette, filter: &mut String) -> bool {
 }
 
 impl File {
-	fn row(&self, ui: &mut Ui, pal: &Palette, height: f32, paths: bool) -> bool {
-		let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+	// The folder preview does not hold a mapping open while the user browses other files.
+	fn reader(&self, path: &Path) -> Result<PakReader, String> {
+		let reader = PakReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+		if reader
+			.entries()
+			.get(self.index)
+			.is_none_or(|entry| entry.name_lossy() != self.name)
+		{
+			return Err(format!("{}: no longer in {}", self.name, path.display()));
+		}
+		Ok(reader)
+	}
+
+	fn needs_decode(&self, path: &Path) -> bool {
+		*self.needs_decode.get_or_init(|| {
+			if !xml::is_xml_name(&self.name) {
+				return false;
+			}
+			let Ok(reader) = self.reader(path) else { return false };
+			let entry = &reader.entries()[self.index];
+			let Ok((head, tail)) = reader.split(entry) else {
+				return false;
+			};
+			// Both encoded forms have a one-byte signature. Even a large XML needs only a prefix for the menu.
+			let mut first = [0];
+			if entry.method == METHOD_DEFLATE {
+				let mut decoder = flate2::bufread::DeflateDecoder::new(head.as_slice().chain(tail));
+				if decoder.read_exact(&mut first).is_err() {
+					return false;
+				}
+			} else if let Some(&byte) = head.as_slice().first() {
+				first[0] = byte;
+			}
+			browse::Stored::from_form(xml::detect(&first), &first).needs_decode()
+		})
+	}
+
+	fn row(&self, ui: &mut Ui, pal: &Palette, height: f32, paths: bool, path: &Path) -> egui::Response {
+		let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), height));
+		let response = ui.interact(rect, ui.make_persistent_id((path, self.index)), Sense::click());
 		if response.hovered() {
 			ui.painter().rect_filled(rect, 4.0, pal.surface_hi);
 		}
@@ -301,7 +363,6 @@ impl File {
 		response
 			.on_hover_cursor(egui::CursorIcon::PointingHand)
 			.on_hover_text(format!("{}\nClick to show in archive", self.name))
-			.clicked()
 	}
 }
 
@@ -345,6 +406,47 @@ mod tests {
 		assert!(Directory::read(&path).unwrap().files.is_empty());
 		fs::write(&path, b"damaged").unwrap();
 		assert!(Directory::read(&path).is_err());
+		fs::remove_file(path).unwrap();
+	}
+
+	#[test]
+	fn menu_detects_encoded_entries_after_sorting_and_filtering() {
+		use aionpak_commons::pak::Codec;
+
+		let path = std::env::temp_dir().join(format!("aionpak-menu-{}.pak", std::process::id()));
+		let mut writer = PakWriter::new(Vec::new(), Flavor::Aion);
+		let mut codec = Codec::new(1);
+		for (name, first, len) in [
+			("z.xml", 0x80, 2048),
+			("dir/", 0, 0),
+			("dir/Page.HTML", 0x81, 1),
+			("a.xml", b'<', 1024),
+			("other.bin", 0x80, 1),
+		] {
+			let (method, data) = codec.compress(vec![first; len]);
+			assert_eq!(method == METHOD_DEFLATE, len > 1);
+			writer
+				.add(&WriteEntry {
+					name: name.as_bytes(),
+					method,
+					crc: 0,
+					size: len as u32,
+					prefix: &[],
+					data: &data,
+					time: Default::default(),
+				})
+				.unwrap();
+		}
+		fs::write(&path, writer.finish().unwrap()).unwrap();
+		let mut dir = Directory::read(&path).unwrap();
+		dir.filter("*.xml");
+		assert!(dir.files.iter().all(|file| file.needs_decode.get().is_none()));
+		assert_eq!(dir.shown, [0, 3]);
+		assert!(!dir.files[0].needs_decode(&path));
+		assert!(dir.files[1].needs_decode(&path));
+		assert!(!dir.files[2].needs_decode(&path));
+		assert!(dir.files[3].needs_decode(&path));
+		assert_eq!(dir.files[3].index, 0);
 		fs::remove_file(path).unwrap();
 	}
 
