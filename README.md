@@ -20,7 +20,7 @@
 Aion Pak unpacks and repacks the `.pak` archives of the Aion client. It decrypts and decodes the client's XML and
 HTML into plain text you can edit, and packs your changes back.
 
-- **Browse** an archive and preview its text, XML, textures, sounds, 3D models and fonts.
+- **Browse** folders and archives with previews for text, XML, textures, sounds, 3D models and fonts.
 - **Extract** one archive or the whole client, with XML and HTML as readable text.
 - **Search** the text of every file of an archive or of the whole client, compiled XML included, without
   extracting anything.

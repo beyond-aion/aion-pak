@@ -295,7 +295,11 @@ impl FolderView {
 				let icon_color = if row.is_dir { pal.text_dim } else { pal.accent };
 				let icon_rect = egui::Rect::from_min_size(rect.left_center() + Vec2::new(8.0, -7.0), Vec2::splat(14.0));
 				icons::file_icon(&mut ui.new_child(egui::UiBuilder::new().max_rect(icon_rect)), kind, icon_color);
-				ui.painter().text(
+				let mut name_rect = rect;
+				if !row.is_dir {
+					name_rect.max.x -= 82.0;
+				}
+				ui.painter_at(name_rect).text(
 					rect.left_center() + Vec2::new(30.0, 0.0),
 					egui::Align2::LEFT_CENTER,
 					&row.name,
@@ -335,7 +339,7 @@ impl FolderView {
 					};
 				}
 				if !row.is_dir {
-					response.on_hover_text("Double-click to look inside. Click, Ctrl+click or Shift+click to pick archives to extract.");
+					response.on_hover_text("Click to preview, double-click to open. Ctrl+click or Shift+click selects multiple archives.");
 				}
 			}
 		});

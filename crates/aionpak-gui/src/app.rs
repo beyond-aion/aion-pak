@@ -1,5 +1,7 @@
 //! The shell: title bar, section rail, content and the status bar at the bottom.
 
+mod contents;
+
 use crate::browse::{self, Archive};
 use crate::clock;
 use crate::compare_view;
@@ -228,6 +230,7 @@ pub struct Shell {
 	details_open: bool,
 	archive: Option<Archive>,
 	folder: Option<FolderView>,
+	contents: contents::Contents,
 	open_error: Option<String>,
 	loading: Option<Loading>,
 	filter: String,
@@ -296,6 +299,7 @@ impl Shell {
 			details_open: pane_open,
 			archive: None,
 			folder: None,
+			contents: contents::Contents::default(),
 			open_error: None,
 			loading: None,
 			filter: String::new(),
@@ -455,12 +459,15 @@ impl Shell {
 		self.open_error = None;
 		self.log_line(false, format!("opened folder {}", path.display()));
 		self.remember(&path);
+		self.contents = contents::Contents::default();
 		self.folder = Some(FolderView::open(path));
 	}
 
 	fn close_archive(&mut self) {
 		self.stop_form_scan();
 		self.archive = None;
+		self.contents.clear();
+		self.loading = None;
 		self.clear_selection();
 		self.filter.clear();
 		self.folder_key.clear();
@@ -750,6 +757,7 @@ impl Shell {
 						self.settings.recent.retain(|known| *known != path);
 						self.settings.save();
 					}
+					self.pending_reveal = None;
 					self.open_error = Some(error);
 				}
 			}
@@ -1139,10 +1147,10 @@ impl Shell {
 				}
 			} else if let Some(folder) = &self.folder {
 				let selected = folder.selection.len();
-				let label = if selected == 0 {
-					"Extract every archive".to_owned()
-				} else {
-					format!("Extract {selected} archives")
+				let label = match selected {
+					0 => "Extract every archive".to_owned(),
+					1 => "Extract 1 archive".to_owned(),
+					_ => format!("Extract {selected} archives"),
 				};
 				let nothing = selected == 0 && !folder.paks_below;
 				if theme::add_primary(ui, !busy && !nothing, theme::primary(pal, &label))
@@ -1258,95 +1266,17 @@ impl Shell {
 		}
 	}
 
-	fn archive_view(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-		let typing = ui.ctx().memory(|m| m.focused().is_some());
-		let (select_all, up, enter, step) = ui.ctx().input(|i| {
-			let step = if typing {
-				0
-			} else {
-				i.num_presses(Key::ArrowDown) as i32 - i.num_presses(Key::ArrowUp) as i32
-			};
-			(
-				!typing && i.modifiers.command && i.key_pressed(Key::A),
-				!typing && i.key_pressed(Key::Backspace),
-				!typing && i.key_pressed(Key::Enter),
-				step,
-			)
-		});
-		if select_all {
-			self.selection = self.items.iter().filter_map(Item::key).collect();
-		}
-		if step != 0 {
-			self.step_focus(step);
-		}
-		if up && !self.searching() {
-			self.go_up();
-		}
-		if enter {
-			match self.focus.clone() {
-				Some(RowKey::Folder(key)) => self.set_folder(key),
-				Some(RowKey::Entry(index)) => {
-					if let Some(archive) = &self.archive {
-						let mode = preferred_mode(archive, index);
-						self.open_entry(index, mode);
-					}
-				}
-				None => {}
-			}
-		}
-		let Some(archive) = self.archive.as_ref() else {
-			return;
-		};
-		let searching = self.searching();
-		let shown = searching.then_some(self.items.len());
-		archive_strip(ui, archive, shown, self.form_scan.is_some());
-		ui.add_space(2.0);
-		// Opened from a client folder, the path starts there: the folder's crumbs lead back to it.
-		let outside: Vec<(String, PathBuf)> = self.folder.as_ref().map_or_else(Vec::new, |folder| {
-			let mut crumbs = vec![(
-				folder.root.file_name().map_or_else(|| folder.root.display().to_string(), |n| n.to_string_lossy().into_owned()),
-				PathBuf::new(),
-			)];
-			let inside = archive.path.parent().and_then(|p| p.strip_prefix(&folder.root).ok());
-			let mut prefix = PathBuf::new();
-			for part in inside.into_iter().flat_map(|p| p.iter()) {
-				prefix.push(part);
-				crumbs.push((part.to_string_lossy().into_owned(), prefix.clone()));
-			}
-			crumbs
-		});
-		let mut back_to = None;
-		let jump = breadcrumb(ui, pal, archive, &self.folder_names, searching, &outside, &mut back_to);
-		if let Some(dir) = back_to {
-			self.close_archive();
-			if let Some(folder) = &mut self.folder {
-				folder.enter(dir);
-			}
-			return;
-		}
-		ui.add_space(4.0);
+	fn close_pane(&mut self) {
+		self.details_open = false;
+		self.settings.pane_open = false;
+		self.settings.save();
+	}
 
-		let focused_entry = match &self.focus {
-			Some(RowKey::Entry(index)) => Some(*index),
-			_ => None,
-		};
-		let wanted = focused_entry.filter(|_| self.details_open && self.selection.len() <= 1);
-		if self.preview.as_ref().map(|(built, _)| *built) != wanted {
-			// Release the previous mesh or texture before decoding its replacement.
-			self.preview = None;
-			self.preview = wanted.and_then(|index| self.load_preview(ui.ctx(), index));
-		}
-		let archive = self.archive.as_ref().expect("checked above");
-
-		let mut pick = None;
-		let mut table_action = None;
-		let mut close_details = false;
-		let mut detail_tab = self.detail_tab;
+	fn pane_layout(&mut self, ui: &mut egui::Ui, pal: &Palette, full: Rect) -> (Rect, Option<Rect>, bool) {
 		// Open unless closed, whatever is picked: a pane that comes and goes with the selection pulls the table
 		// about under the pointer.
 		let has_details = self.details_open;
 
-		let full = ui.available_rect_before_wrap();
 		let inspector = theme::density(ui.ctx()).inspector_width();
 		let side = ui.ctx().animate_bool_with_time(
 			egui::Id::unique("details-side"),
@@ -1433,6 +1363,95 @@ impl Shell {
 			}
 		}
 
+		(table_rect, details_rect, side > 0.01)
+	}
+
+	fn archive_view(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+		let typing = ui.ctx().memory(|m| m.focused().is_some());
+		let (select_all, up, enter, step) = ui.ctx().input(|i| {
+			let step = if typing {
+				0
+			} else {
+				i.num_presses(Key::ArrowDown) as i32 - i.num_presses(Key::ArrowUp) as i32
+			};
+			(
+				!typing && i.modifiers.command && i.key_pressed(Key::A),
+				!typing && i.key_pressed(Key::Backspace),
+				!typing && i.key_pressed(Key::Enter),
+				step,
+			)
+		});
+		if select_all {
+			self.selection = self.items.iter().filter_map(Item::key).collect();
+		}
+		if step != 0 {
+			self.step_focus(step);
+		}
+		if up && !self.searching() {
+			self.go_up();
+		}
+		if enter {
+			match self.focus.clone() {
+				Some(RowKey::Folder(key)) => self.set_folder(key),
+				Some(RowKey::Entry(index)) => {
+					if let Some(archive) = &self.archive {
+						let mode = preferred_mode(archive, index);
+						self.open_entry(index, mode);
+					}
+				}
+				None => {}
+			}
+		}
+		let Some(archive) = self.archive.as_ref() else {
+			return;
+		};
+		let searching = self.searching();
+		let shown = searching.then_some(self.items.len());
+		archive_strip(ui, archive, shown, self.form_scan.is_some());
+		ui.add_space(2.0);
+		// Opened from a client folder, the path starts there: the folder's crumbs lead back to it.
+		let outside: Vec<(String, PathBuf)> = self.folder.as_ref().map_or_else(Vec::new, |folder| {
+			let mut crumbs = vec![(
+				folder.root.file_name().map_or_else(|| folder.root.display().to_string(), |n| n.to_string_lossy().into_owned()),
+				PathBuf::new(),
+			)];
+			let inside = archive.path.parent().and_then(|p| p.strip_prefix(&folder.root).ok());
+			let mut prefix = PathBuf::new();
+			for part in inside.into_iter().flat_map(|p| p.iter()) {
+				prefix.push(part);
+				crumbs.push((part.to_string_lossy().into_owned(), prefix.clone()));
+			}
+			crumbs
+		});
+		let mut back_to = None;
+		let jump = breadcrumb(ui, pal, archive, &self.folder_names, searching, &outside, &mut back_to);
+		if let Some(dir) = back_to {
+			self.close_archive();
+			if let Some(folder) = &mut self.folder {
+				folder.enter(dir);
+			}
+			return;
+		}
+		ui.add_space(4.0);
+
+		let focused_entry = match &self.focus {
+			Some(RowKey::Entry(index)) => Some(*index),
+			_ => None,
+		};
+		let wanted = focused_entry.filter(|_| self.details_open && self.selection.len() <= 1);
+		if self.preview.as_ref().map(|(built, _)| *built) != wanted {
+			// Release the previous mesh or texture before decoding its replacement.
+			self.preview = None;
+			self.preview = wanted.and_then(|index| self.load_preview(ui.ctx(), index));
+		}
+		let full = ui.available_rect_before_wrap();
+		let (table_rect, details_rect, beside) = self.pane_layout(ui, pal, full);
+		let archive = self.archive.as_ref().expect("checked above");
+
+		let mut pick = None;
+		let mut table_action = None;
+		let mut close_details = false;
+		let mut detail_tab = self.detail_tab;
 		let scroll_to = self.scroll_to.take();
 		// Table and pane are laid out in children that do not count towards the sheet's size: whatever they hold
 		// that will not fit is cut off at their edge. Counted, it grew the sheet past the window, where it hid the
@@ -1476,7 +1495,7 @@ impl Shell {
 						match (focused_entry, self.selection.len()) {
 							(Some(index), 0 | 1) => {
 								let preview = self.preview.as_ref().map(|(_, preview)| preview);
-								let columns = if side > 0.01 { 2 } else { 4 };
+								let columns = if beside { 2 } else { 4 };
 								details(ui, archive, index, columns, preview, &mut close_details, &mut detail_tab);
 							}
 							(_, 0) => overview(ui, archive, &self.folder_key, &self.items, pal, &mut close_details),
@@ -1490,9 +1509,7 @@ impl Shell {
 
 		self.detail_tab = detail_tab;
 		if close_details {
-			self.details_open = false;
-			self.settings.pane_open = false;
-			self.settings.save();
+			self.close_pane();
 		}
 		if let Some(key) = jump {
 			self.filter.clear();
@@ -1548,7 +1565,21 @@ impl Shell {
 			folder.enter(dir);
 		}
 		ui.add_space(4.0);
-		theme::card(pal).inner_margin(Margin::same(6)).show(ui, |ui| {
+		let full = ui.available_rect_before_wrap();
+		let (table, pane, _) = if folder.rows.iter().any(|row| !row.is_dir) {
+			self.pane_layout(ui, pal, full)
+		} else {
+			(full, None, false)
+		};
+		let Some(folder) = &mut self.folder else {
+			return;
+		};
+		if ui.input(|i| i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::ArrowDown)) {
+			ui.memory_mut(|m| m.surrender_focus(egui::Id::unique("pak-filter")));
+		}
+		let mut list = ui.new_child(egui::UiBuilder::new().max_rect(table));
+		list.set_clip_rect(table.intersect(ui.clip_rect()));
+		theme::card(pal).inner_margin(Margin::same(6)).show(&mut list, |ui| {
 			match folder.ui(ui, pal) {
 				FolderAction::None => {}
 				FolderAction::Enter(dir) => folder.enter(dir),
@@ -1556,6 +1587,28 @@ impl Shell {
 				FolderAction::Pick { path, ctrl, shift } => folder.select(path, ctrl, shift),
 			}
 		});
+		if let Some(rect) = pane {
+			let mut panel = ui.new_child(egui::UiBuilder::new().id_salt("pak-contents").max_rect(rect));
+			panel.set_clip_rect(rect.intersect(ui.clip_rect()));
+			let mut close = false;
+			let entry = theme::card(pal)
+				.show(&mut panel, |ui| {
+					ui.set_min_size(ui.available_size().max(Vec2::ZERO));
+					self.contents.show(ui, pal, folder, &mut close)
+				})
+				.inner;
+			if let Some((path, name)) = entry {
+				self.pending_reveal = Some((folder.root.join(&path), name));
+				self.detail_tab = DetailTab::Preview;
+				*action = WorkspaceAction::OpenInFolder(path);
+			}
+			if close {
+				self.close_pane();
+			}
+		} else {
+			self.contents.clear();
+		}
+		ui.advance_cursor_after_rect(full);
 	}
 
 	fn pick_row(&mut self, pick: Pick) {
@@ -3109,8 +3162,9 @@ fn elide(ui: &egui::Ui, text: &str, width: f32, font: FontId) -> String {
 const WINDOW_HELP: [(&str, &str); 10] = [
 	(
 		"Browse",
-		"Open a .pak, or a client folder to see its directories and archives; double-click an archive to look \
-		 inside. Extract takes everything, what the filter shows, or the selection (Ctrl+click, Shift+click, \
+		"Open a .pak or a client folder. Click an archive to preview its files, or double-click to open it. \
+		 The preview filter stays as you move between archives. Click a result to go to that file. \
+		 Extract takes everything, what the filter shows, or the selection (Ctrl+click, Shift+click, \
 		 Ctrl+A). Double-click a file to open it in the program your system uses for it, or right-click for more. \
 		 The preview pane, beside the table or under it in a narrow window, shows the selected file (picture, \
 		 text, sound, model or font) with its details and first bytes; closed, it leaves a strip that opens it \
