@@ -396,18 +396,18 @@ impl Shell {
 		let Some(last) = self.settings.recent.first().cloned().filter(|path| path.exists()) else {
 			return;
 		};
-		// Taken first: opening the folder forgets the archive that was open in it.
-		let archive = self.settings.last_archive.clone();
-		self.open(ctx, last.clone());
-		if let (Some(folder), Some(archive)) = (&mut self.folder, archive)
-			&& archive.starts_with(&last)
-			&& archive.is_file()
-		{
-			// Show the folder the archive sits in, so going back lands where the user was.
-			if let Some(dir) = archive.parent().and_then(|dir| dir.strip_prefix(&last).ok()) {
-				folder.enter(dir.to_path_buf());
-			}
-			self.open_archive(ctx, archive);
+		if !last.is_dir() {
+			self.open(ctx, last);
+			return;
+		}
+		let archive = self
+			.settings
+			.last_archive
+			.clone()
+			.filter(|path| path.starts_with(&last) && path.is_file());
+		self.open_folder(ctx, last, archive.as_deref());
+		if let Some(path) = archive {
+			self.open_archive(ctx, path);
 		}
 	}
 
@@ -415,7 +415,7 @@ impl Shell {
 	fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
 		self.section = Section::Browse;
 		if path.is_dir() {
-			self.open_folder(path);
+			self.open_folder(ctx, path, None);
 		} else {
 			self.open_archive_in_tree(ctx, path);
 		}
@@ -428,13 +428,7 @@ impl Shell {
 		self.close_archive();
 		self.open_error = None;
 		let root = folder::tree_root(&path);
-		let mut view = FolderView::open(root.clone());
-		if let Some(dir) = path.parent().and_then(|dir| dir.strip_prefix(&root).ok())
-			&& !dir.as_os_str().is_empty()
-		{
-			view.enter(dir.to_path_buf());
-		}
-		self.folder = Some(view);
+		self.folder = Some(FolderView::open(ctx, root, Some(&path)));
 		self.remember(&path);
 		self.open_archive(ctx, path);
 	}
@@ -453,14 +447,14 @@ impl Shell {
 		self.open_error = None;
 	}
 
-	fn open_folder(&mut self, path: PathBuf) {
+	fn open_folder(&mut self, ctx: &egui::Context, path: PathBuf, archive: Option<&Path>) {
 		self.stop_form_scan();
 		self.close_archive();
 		self.open_error = None;
 		self.log_line(false, format!("opened folder {}", path.display()));
 		self.remember(&path);
 		self.contents = contents::Contents::default();
-		self.folder = Some(FolderView::open(path));
+		self.folder = Some(FolderView::open(ctx, path, archive));
 	}
 
 	fn close_archive(&mut self) {
@@ -1152,7 +1146,8 @@ impl Shell {
 					1 => "Extract 1 archive".to_owned(),
 					_ => format!("Extract {selected} archives"),
 				};
-				let nothing = selected == 0 && !folder.paks_below;
+				let available = folder.paks_below();
+				let nothing = selected == 0 && available != Some(true);
 				if theme::add_primary(ui, !busy && !nothing, theme::primary(pal, &label))
 					.on_hover_text(
 						"Every archive in this folder and below is unpacked into a <name>.pak/ folder at its place in \
@@ -1160,6 +1155,8 @@ impl Shell {
 					)
 					.on_disabled_hover_text(if busy {
 						"Another job is running"
+					} else if available.is_none() {
+						"Checking subfolders for archives..."
 					} else {
 						"No archives in this folder or below"
 					})
@@ -1428,7 +1425,7 @@ impl Shell {
 		if let Some(dir) = back_to {
 			self.close_archive();
 			if let Some(folder) = &mut self.folder {
-				folder.enter(dir);
+				folder.enter(ui.ctx(), dir);
 			}
 			return;
 		}
@@ -1562,7 +1559,7 @@ impl Shell {
 			folder.select_all_shown();
 		}
 		if let Some(dir) = folder.breadcrumb(ui, pal) {
-			folder.enter(dir);
+			folder.enter(ui.ctx(), dir);
 		}
 		ui.add_space(4.0);
 		let full = ui.available_rect_before_wrap();
@@ -1582,7 +1579,7 @@ impl Shell {
 		theme::card(pal).inner_margin(Margin::same(6)).show(&mut list, |ui| {
 			match folder.ui(ui, pal) {
 				FolderAction::None => {}
-				FolderAction::Enter(dir) => folder.enter(dir),
+				FolderAction::Enter(dir) => folder.enter(ui.ctx(), dir),
 				FolderAction::Open(path) => *action = WorkspaceAction::OpenInFolder(path),
 				FolderAction::Pick { path, ctrl, shift } => folder.select(path, ctrl, shift),
 			}

@@ -4,8 +4,9 @@ use crate::icons;
 use crate::theme::{self, Palette};
 use crate::units::human_bytes;
 use egui::{RichText, Sense, Vec2};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, Weak};
 
 pub struct Row {
 	pub name: String,
@@ -31,7 +32,7 @@ pub struct FolderView {
 	pub selection: BTreeSet<PathBuf>,
 	pub error: Option<String>,
 	/// Whether the current directory or one below it holds an archive: what "Extract every archive" works on.
-	pub paks_below: bool,
+	paks_below: Arc<OnceLock<bool>>,
 	anchor: Option<PathBuf>,
 	/// The row the arrow keys are on, and whether it still has to be scrolled into view.
 	cursor: Option<PathBuf>,
@@ -39,24 +40,30 @@ pub struct FolderView {
 }
 
 impl FolderView {
-	pub fn open(root: PathBuf) -> Self {
+	pub fn open(ctx: &egui::Context, root: PathBuf, archive: Option<&Path>) -> Self {
+		// Keep the root for navigation, but only list the directory we will actually show.
+		let dir = archive
+			.and_then(Path::parent)
+			.and_then(|path| path.strip_prefix(&root).ok())
+			.map(Path::to_owned)
+			.unwrap_or_default();
 		let mut view = FolderView {
 			root,
-			dir: PathBuf::new(),
+			dir,
 			filter: String::new(),
 			rows: Vec::new(),
 			selection: BTreeSet::new(),
 			error: None,
-			paks_below: false,
+			paks_below: Arc::default(),
 			anchor: None,
 			cursor: None,
 			scroll_to_cursor: false,
 		};
-		view.rescan();
+		view.rescan(ctx);
 		view
 	}
 
-	pub fn enter(&mut self, dir: PathBuf) {
+	pub fn enter(&mut self, ctx: &egui::Context, dir: PathBuf) {
 		// Going up, the cursor lands on the folder just left, so the arrows carry on from there.
 		let left = self.dir.ancestors().find(|a| a.parent() == Some(dir.as_path())).map(Path::to_path_buf);
 		self.dir = dir;
@@ -65,28 +72,31 @@ impl FolderView {
 		self.anchor = None;
 		self.cursor = left;
 		self.scroll_to_cursor = self.cursor.is_some();
-		self.rescan();
+		self.rescan(ctx);
 	}
 
-	fn rescan(&mut self) {
+	pub fn paks_below(&self) -> Option<bool> {
+		self.paks_below.get().copied()
+	}
+
+	fn rescan(&mut self, ctx: &egui::Context) {
 		let path = self.root.join(&self.dir);
-		self.paks_below = any_pak(&path);
 		match std::fs::read_dir(&path) {
 			Ok(entries) => {
 				let mut rows: Vec<Row> = entries
 					.filter_map(Result::ok)
 					.filter_map(|entry| {
-						let name = entry.file_name().to_string_lossy().into_owned();
-						let meta = entry.metadata().ok()?;
-						let is_dir = meta.is_dir();
-						if !is_dir && !name.to_ascii_lowercase().ends_with(".pak") {
+						let kind = entry.file_type().ok()?;
+						let is_dir = kind.is_dir();
+						let name = entry.file_name();
+						if !(is_dir || kind.is_file() && is_pak(Path::new(&name))) {
 							return None;
 						}
 						Some(Row {
 							path: self.dir.join(&name),
-							name,
+							name: name.to_string_lossy().into_owned(),
 							is_dir,
-							size: if is_dir { 0 } else { meta.len() },
+							size: if is_dir { 0 } else { entry.metadata().ok()?.len() },
 						})
 					})
 					.collect();
@@ -103,6 +113,13 @@ impl FolderView {
 				self.error = Some(err.to_string());
 			}
 		}
+		let has_pak = self.rows.iter().any(|row| !row.is_dir);
+		self.paks_below = if has_pak || self.rows.is_empty() {
+			Arc::new(OnceLock::from(has_pak))
+		} else {
+			let dirs = self.rows.iter().map(|row| self.root.join(&row.path)).collect();
+			check_subfolders(ctx.clone(), dirs)
+		};
 	}
 
 	/// Rows that pass the filter, as indexes into `rows`.
@@ -354,22 +371,40 @@ fn is_pak(path: &Path) -> bool {
 	path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pak"))
 }
 
-/// Whether `dir` or a folder below it holds an archive; stops at the first one, so a client answers at once.
-fn any_pak(dir: &Path) -> bool {
-	let Ok(entries) = std::fs::read_dir(dir) else {
-		return false;
-	};
-	let mut subdirs = Vec::new();
-	for entry in entries.filter_map(Result::ok) {
-		let Ok(kind) = entry.file_type() else { continue };
-		if kind.is_file() && is_pak(&entry.path()) {
-			return true;
+/// Only the current view owns the result. Leaving the folder cancels the walk without waiting for disk I/O.
+fn check_subfolders(ctx: egui::Context, dirs: VecDeque<PathBuf>) -> Arc<OnceLock<bool>> {
+	let result = Arc::new(OnceLock::new());
+	let target = Arc::downgrade(&result);
+	rayon::spawn(move || {
+		let found = any_pak(dirs, &target);
+		if let Some(result) = target.upgrade() {
+			let _ = result.set(found);
+			ctx.request_repaint();
 		}
-		if kind.is_dir() {
-			subdirs.push(entry.path());
+	});
+	result
+}
+
+fn any_pak(mut dirs: VecDeque<PathBuf>, target: &Weak<OnceLock<bool>>) -> bool {
+	while let Some(dir) = dirs.pop_front() {
+		if target.strong_count() == 0 {
+			return false;
+		}
+		let Ok(entries) = std::fs::read_dir(dir) else { continue };
+		for entry in entries.filter_map(Result::ok) {
+			if target.strong_count() == 0 {
+				return false;
+			}
+			let Ok(kind) = entry.file_type() else { continue };
+			if kind.is_file() && is_pak(&entry.path()) {
+				return true;
+			}
+			if kind.is_dir() {
+				dirs.push_back(entry.path());
+			}
 		}
 	}
-	subdirs.iter().any(|sub| any_pak(sub))
+	false
 }
 
 /// Subfolder names of `dir` in lower case; nothing when it cannot be read.
@@ -428,6 +463,42 @@ mod tests {
 	fn touch(path: &Path) {
 		fs::create_dir_all(path.parent().unwrap()).unwrap();
 		fs::write(path, b"").unwrap();
+	}
+
+	#[test]
+	fn opening_an_archive_keeps_navigation_and_selection_relative_to_the_root() {
+		let ctx = egui::Context::default();
+		let root = std::env::temp_dir().join(format!("aionpak-navigation-{}", std::process::id()));
+		let pak = root.join("Data/Skills/skills.PAK");
+		touch(&pak);
+		touch(&root.join("Data/Skills/notes.txt"));
+		let mut view = FolderView::open(&ctx, root.clone(), Some(&pak));
+		assert_eq!(view.dir, Path::new("Data/Skills"));
+		assert_eq!(view.paks_below(), Some(true));
+		view.select_all_shown();
+		assert_eq!(view.selected_paks(), [PathBuf::from("Data/Skills/skills.PAK")]);
+
+		view.enter(&ctx, "Data".into());
+		assert!(view.selection.is_empty());
+		assert_eq!(view.cursor.as_deref(), Some(Path::new("Data/Skills")));
+		assert!(*view.paks_below.wait());
+		fs::remove_dir_all(root).unwrap();
+	}
+
+	#[test]
+	fn changing_folders_discards_the_previous_check() {
+		let ctx = egui::Context::default();
+		let root = std::env::temp_dir().join(format!("aionpak-subfolders-{}", std::process::id()));
+		touch(&root.join("Data/nested/file.pak"));
+		touch(&root.join("Empty/sub/notes.txt"));
+		let mut view = FolderView::open(&ctx, root.clone(), None);
+		let previous = Arc::clone(&view.paks_below);
+		view.enter(&ctx, "Empty".into());
+		assert!(*previous.wait());
+		assert!(!*view.paks_below.wait());
+		view.enter(&ctx, "Empty/sub".into());
+		assert_eq!(view.paks_below(), Some(false));
+		fs::remove_dir_all(root).unwrap();
 	}
 
 	#[test]
