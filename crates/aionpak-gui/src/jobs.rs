@@ -202,8 +202,24 @@ pub fn verify_archive(reader: Arc<PakReader>, label: String, deep: bool) -> Job 
 	})
 }
 
-/// Reads the XML and HTML entries once and records the form each one is stored in.
-pub fn scan_forms(reader: Arc<PakReader>, entries: Vec<(usize, String)>, forms: Arc<Vec<AtomicU8>>) -> Job {
+/// Large entries can be identified before the full CRC check. Plain text needs all bytes to distinguish UTF-8.
+fn early_form(reader: &PakReader, entry: &aionpak_commons::pak::Entry) -> Option<Stored> {
+	if entry.size < 256 * 1024 {
+		return None;
+	}
+	let bytes = crate::browse::prefix(reader, entry, 256).ok()?;
+	match xml::detect(&bytes) {
+		xml::Form::Text => None,
+		form => Some(Stored::from_form(form, &bytes)),
+	}
+}
+
+pub fn scan_forms(
+	ctx: egui::Context,
+	reader: Arc<PakReader>,
+	entries: Vec<(usize, String)>,
+	forms: Arc<Vec<AtomicU8>>,
+) -> Job {
 	spawn(JobKind::Forms, "reading forms", None, move |progress| {
 		let all = reader.entries();
 		let (files, bytes) = entries
@@ -211,6 +227,19 @@ pub fn scan_forms(reader: Arc<PakReader>, entries: Vec<(usize, String)>, forms: 
 			.fold((0u64, 0u64), |(f, b), (index, _)| (f + 1, b + all[*index].size as u64));
 		progress.add_total(files, bytes);
 
+		let mut published = false;
+		for (index, _) in &entries {
+			if progress.cancelled() {
+				return Ok("cancelled".to_owned());
+			}
+			if let Some(form) = early_form(&reader, &all[*index]) {
+				forms[*index].store(form as u8, Relaxed);
+				published = true;
+			}
+		}
+		if published {
+			ctx.request_repaint();
+		}
 		entries.par_iter().for_each_init(
 			|| (Codec::new(0), Vec::new()),
 			|(codec, buffer), (index, name)| {
@@ -223,7 +252,10 @@ pub fn scan_forms(reader: Arc<PakReader>, entries: Vec<(usize, String)>, forms: 
 						let stored = Stored::from_form(xml::detect(buffer), buffer);
 						forms[*index].store(stored as u8, Relaxed);
 					}
-					Err(err) => progress.error(format!("{name}: {err}")),
+					Err(err) => {
+						forms[*index].store(Stored::Unknown as u8, Relaxed);
+						progress.error(format!("{name}: {err}"));
+					}
 				}
 				progress.advance(1, all[*index].size as u64);
 			},
@@ -381,7 +413,8 @@ pub fn compare(first: PathBuf, second: PathBuf, slot: crate::compare_view::Slot)
 			let files: usize = report.paks.iter().map(|p| p.entries.len()).sum();
 			format!("{differ} of {} archives differ, {files} files", report.paks.len())
 		};
-		*slot.lock().unwrap() = Some(report);
+		let stats = crate::compare_view::Stats::new(&report);
+		*slot.lock().unwrap() = Some((report, stats));
 		Ok(summary)
 	})
 }

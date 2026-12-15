@@ -8,6 +8,88 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
+/// Path classification can touch slow drives. The receiver belongs to one open request only.
+pub enum Destination {
+	Folder(PathBuf, Option<PathBuf>),
+	Archive(PathBuf, PathBuf),
+}
+
+pub enum Request {
+	Open(PathBuf),
+	Restore(PathBuf, Option<PathBuf>),
+	Drop(Vec<PathBuf>),
+}
+
+impl Request {
+	pub fn resolve(self) -> Option<Destination> {
+		let path = match self {
+			Request::Open(path) => path,
+			Request::Restore(path, archive) => {
+				let meta = path.metadata().ok()?;
+				if meta.is_dir() {
+					let last = archive.filter(|last| last.starts_with(&path) && last.is_file());
+					return Some(Destination::Folder(path, last));
+				}
+				path
+			}
+			Request::Drop(paths) => paths.into_iter().find(|p| is_pak(p) || p.is_dir())?,
+		};
+		Some(if path.is_dir() {
+			Destination::Folder(path, None)
+		} else {
+			let root = tree_root(&path);
+			Destination::Archive(path, root)
+		})
+	}
+}
+
+#[derive(Default)]
+pub struct Recent {
+	paths: std::collections::HashMap<PathBuf, CachedPath>,
+}
+
+struct CachedPath {
+	checked: std::time::Instant,
+	kind: Option<bool>,
+	refresh: Arc<OnceLock<Option<bool>>>,
+}
+
+impl Recent {
+	/// Some(true) is a folder, Some(false) a file. Retain the previous answer during refresh.
+	pub fn kind(&mut self, ctx: &egui::Context, path: &Path) -> Option<bool> {
+		let check = |previous| {
+			let refresh = Arc::new(OnceLock::new());
+			let result = Arc::clone(&refresh);
+			let path = path.to_owned();
+			let ctx = ctx.clone();
+			rayon::spawn(move || {
+				let _ = result.set(path.metadata().ok().map(|m| m.is_dir()));
+				ctx.request_repaint();
+			});
+			CachedPath {
+				checked: std::time::Instant::now(),
+				kind: previous,
+				refresh,
+			}
+		};
+		let cached = self
+			.paths
+			.entry(path.to_owned())
+			.or_insert_with(|| check(Some(!is_pak(path))));
+		if let Some(&kind) = cached.refresh.get() {
+			cached.kind = kind;
+			if cached.checked.elapsed() > std::time::Duration::from_secs(3) {
+				*cached = check(kind);
+			}
+		}
+		cached.kind
+	}
+
+	pub fn retain(&mut self, paths: &[PathBuf]) {
+		self.paths.retain(|p, _| paths.contains(p));
+	}
+}
+
 pub struct Row {
 	pub name: String,
 	/// Relative to the root.
@@ -31,6 +113,7 @@ pub struct FolderView {
 	pub rows: Vec<Row>,
 	pub selection: BTreeSet<PathBuf>,
 	pub error: Option<String>,
+	listing: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<Row>>>>,
 	/// Whether the current directory or one below it holds an archive: what "Extract every archive" works on.
 	paks_below: Arc<OnceLock<bool>>,
 	anchor: Option<PathBuf>,
@@ -54,6 +137,7 @@ impl FolderView {
 			rows: Vec::new(),
 			selection: BTreeSet::new(),
 			error: None,
+			listing: None,
 			paks_below: Arc::default(),
 			anchor: None,
 			cursor: None,
@@ -80,11 +164,23 @@ impl FolderView {
 	}
 
 	fn rescan(&mut self, ctx: &egui::Context) {
-		let path = self.root.join(&self.dir);
-		match std::fs::read_dir(&path) {
-			Ok(entries) => {
-				let mut rows: Vec<Row> = entries
+		self.rows.clear();
+		self.error = None;
+		self.paks_below = Arc::default();
+		let (send, receive) = std::sync::mpsc::channel();
+		self.listing = Some(receive);
+		let dir = self.dir.clone();
+		let path = self.root.join(&dir);
+		let ctx = ctx.clone();
+		let current = Arc::downgrade(&self.paks_below);
+		rayon::spawn(move || {
+			if current.strong_count() == 0 {
+				return;
+			}
+			let listing = std::fs::read_dir(path).map(|entries| {
+				let mut rows: Vec<_> = entries
 					.filter_map(Result::ok)
+					.take_while(|_| current.strong_count() != 0)
 					.filter_map(|entry| {
 						let kind = entry.file_type().ok()?;
 						let is_dir = kind.is_dir();
@@ -93,26 +189,31 @@ impl FolderView {
 							return None;
 						}
 						Some(Row {
-							path: self.dir.join(&name),
+							path: dir.join(&name),
 							name: name.to_string_lossy().into_owned(),
 							is_dir,
 							size: if is_dir { 0 } else { entry.metadata().ok()?.len() },
 						})
 					})
 					.collect();
-				rows.sort_by(|a, b| {
-					b.is_dir
-						.cmp(&a.is_dir)
-						.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-				});
-				self.rows = rows;
-				self.error = None;
+				rows.sort_by_cached_key(|row| (!row.is_dir, row.name.to_lowercase()));
+				rows
+			});
+			if send.send(listing).is_ok() {
+				ctx.request_repaint();
 			}
-			Err(err) => {
-				self.rows.clear();
-				self.error = Some(err.to_string());
-			}
+		});
+	}
+
+	pub fn poll(&mut self, ctx: &egui::Context) {
+		let Some(listing) = &self.listing else { return };
+		match listing.try_recv() {
+			Ok(Ok(rows)) => self.rows = rows,
+			Ok(Err(error)) => self.error = Some(error.to_string()),
+			Err(std::sync::mpsc::TryRecvError::Empty) => return,
+			Err(_) => self.error = Some("The directory could not be read.".into()),
 		}
+		self.listing = None;
 		let has_pak = self.rows.iter().any(|row| !row.is_dir);
 		self.paks_below = if has_pak || self.rows.is_empty() {
 			Arc::new(OnceLock::from(has_pak))
@@ -177,8 +278,8 @@ impl FolderView {
 		if back && !self.dir.as_os_str().is_empty() {
 			return FolderAction::Enter(self.dir.parent().map(PathBuf::from).unwrap_or_default());
 		}
-		let shown = self.shown();
-		if step != 0 && !shown.is_empty() {
+		let shown = if step == 0 { Vec::new() } else { self.shown() };
+		if !shown.is_empty() {
 			let at = self
 				.cursor
 				.as_ref()
@@ -260,6 +361,10 @@ impl FolderView {
 			ui.label(RichText::new(error).size(12.5).color(pal.error));
 			return action;
 		}
+		if self.listing.is_some() {
+			ui.label(theme::note(pal, "Reading folder…"));
+			return action;
+		}
 		let keyed = self.keys(ui);
 		if !matches!(keyed, FolderAction::None) {
 			return keyed;
@@ -296,6 +401,9 @@ impl FolderView {
 				let at_cursor = self.cursor.as_ref() == Some(&row.path);
 				if at_cursor && scroll_to_cursor {
 					response.scroll_to_me(None);
+				}
+				if !ui.is_rect_visible(rect) {
+					continue;
 				}
 				let selected = self.selection.contains(&row.path) || (at_cursor && row.is_dir);
 				if selected {
@@ -445,7 +553,14 @@ pub fn tree_root(archive: &Path) -> PathBuf {
 	if let Some(client) = start.ancestors().find(|dir| is_client(dir)) {
 		return client.to_path_buf();
 	}
+	// The containing folder is itself a match. Avoid checking all its siblings on the first step.
 	let mut root = start;
+	if let Some(parent) = start.parent()
+		&& !parent.as_os_str().is_empty()
+		&& holds_paks(start)
+	{
+		root = parent;
+	}
 	while let Some(parent) = root.parent() {
 		if !subdirs(parent).iter().any(|(_, dir)| holds_paks(dir)) {
 			break;
@@ -460,6 +575,15 @@ mod tests {
 	use super::*;
 	use std::fs;
 
+	fn finish(view: &mut FolderView, ctx: &egui::Context) {
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+		while view.listing.is_some() {
+			assert!(std::time::Instant::now() < deadline);
+			view.poll(ctx);
+			std::thread::yield_now();
+		}
+	}
+
 	fn touch(path: &Path) {
 		fs::create_dir_all(path.parent().unwrap()).unwrap();
 		fs::write(path, b"").unwrap();
@@ -473,12 +597,14 @@ mod tests {
 		touch(&pak);
 		touch(&root.join("Data/Skills/notes.txt"));
 		let mut view = FolderView::open(&ctx, root.clone(), Some(&pak));
+		finish(&mut view, &ctx);
 		assert_eq!(view.dir, Path::new("Data/Skills"));
 		assert_eq!(view.paks_below(), Some(true));
 		view.select_all_shown();
 		assert_eq!(view.selected_paks(), [PathBuf::from("Data/Skills/skills.PAK")]);
 
 		view.enter(&ctx, "Data".into());
+		finish(&mut view, &ctx);
 		assert!(view.selection.is_empty());
 		assert_eq!(view.cursor.as_deref(), Some(Path::new("Data/Skills")));
 		assert!(*view.paks_below.wait());
@@ -492,12 +618,31 @@ mod tests {
 		touch(&root.join("Data/nested/file.pak"));
 		touch(&root.join("Empty/sub/notes.txt"));
 		let mut view = FolderView::open(&ctx, root.clone(), None);
+		finish(&mut view, &ctx);
 		let previous = Arc::clone(&view.paks_below);
 		view.enter(&ctx, "Empty".into());
+		finish(&mut view, &ctx);
 		assert!(*previous.wait());
 		assert!(!*view.paks_below.wait());
 		view.enter(&ctx, "Empty/sub".into());
+		finish(&mut view, &ctx);
 		assert_eq!(view.paks_below(), Some(false));
+		fs::remove_dir_all(root).unwrap();
+	}
+
+	#[test]
+	fn pending_listing_cannot_replace_the_new_folder() {
+		let ctx = egui::Context::default();
+		let root = std::env::temp_dir().join(format!("aionpak-rapid-{}", std::process::id()));
+		touch(&root.join("first/old.pak"));
+		touch(&root.join("second/new.pak"));
+		let mut view = FolderView::open(&ctx, root.clone(), None);
+		view.enter(&ctx, "first".into());
+		view.enter(&ctx, "second".into());
+		finish(&mut view, &ctx);
+		assert_eq!(view.rows.len(), 1);
+		assert_eq!(view.rows[0].name, "new.pak");
+		assert_eq!(view.paks_below(), Some(true));
 		fs::remove_dir_all(root).unwrap();
 	}
 

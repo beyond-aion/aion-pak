@@ -1,6 +1,8 @@
 //! The shell: title bar, section rail, content and the status bar at the bottom.
 
 mod contents;
+#[cfg(test)]
+mod responsive_tests;
 
 use crate::browse::{self, Archive};
 use crate::clock;
@@ -19,7 +21,7 @@ use egui::{
 	Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Key, Label, Layout, Margin, Modifiers, Rect,
 	RichText, Sense, Stroke, StrokeKind, Vec2,
 };
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -112,7 +114,7 @@ impl Section {
 
 /// What the details pane shows for the selected entry.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DetailTab {
+pub(crate) enum DetailTab {
 	Preview,
 	Metadata,
 	Hex,
@@ -135,6 +137,14 @@ enum Item {
 }
 
 impl Item {
+	fn matches(&self, key: &RowKey) -> bool {
+		match (self, key) {
+			(Item::Folder(folder), RowKey::Folder(path)) => &folder.key == path,
+			(Item::Entry(i), RowKey::Entry(j)) => i == j,
+			_ => false,
+		}
+	}
+
 	fn key(&self) -> Option<RowKey> {
 		match self {
 			Item::Up => None,
@@ -223,6 +233,8 @@ pub struct Shell {
 	/// pointer, so the app never hears of it (KDE) and would treat the pointer as still down, with no hover anywhere.
 	handed_drag: bool,
 	settings: Settings,
+	writes: crate::worker::Queue,
+	launcher: open::Launcher,
 	section: Section,
 	/// Resolved light/dark of the system, to notice when "System" should re-apply.
 	system_dark: bool,
@@ -233,12 +245,16 @@ pub struct Shell {
 	contents: contents::Contents,
 	open_error: Option<String>,
 	loading: Option<Loading>,
+	resolving: Option<Receiver<Option<folder::Destination>>>,
+	recent: folder::Recent,
 	filter: String,
 	/// The folder of the open archive being shown: its key, empty for the top, and its names for the breadcrumb.
 	folder_key: String,
 	folder_names: Vec<String>,
 	/// The rows of the archive table: the current folder, or the matches of the filter across the archive.
 	items: Vec<Item>,
+	shown_totals: Totals,
+	selected_totals: Totals,
 	/// The column the archive table is sorted by, and whether downwards; `None` keeps the archive's order.
 	sort: Option<(Col, bool)>,
 	/// A row to scroll into view on the next frame: one the arrow keys moved to, just enough to show it, or one
@@ -247,15 +263,15 @@ pub struct Shell {
 	/// The row the details pane is about, and everything selected.
 	focus: Option<RowKey>,
 	selection: BTreeSet<RowKey>,
-	/// The entry the preview was built for, and the preview itself.
-	preview: Option<(usize, preview::Preview)>,
+	preview: preview::Pane,
 	detail_tab: DetailTab,
 	/// The job the user started: one at a time, shown in the status bar.
 	job: Option<Job>,
 	/// Background reading of the XML forms of the open archive. Separate from `job`, so starting real work
 	/// does not stop it and leave the FORM column half empty.
 	form_scan: Option<Job>,
-	log: Vec<LogLine>,
+	log: VecDeque<LogLine>,
+	log_errors: usize,
 	/// Lines of the log picked for copying, by index, and where a Shift range starts.
 	log_selected: BTreeSet<usize>,
 	log_anchor: Option<usize>,
@@ -285,16 +301,18 @@ pub struct Shell {
 }
 
 impl Shell {
-	pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, path: Option<PathBuf>) -> Self {
+	pub fn new(ctx: &egui::Context, settings: Settings, path: Option<PathBuf>) -> Self {
 		let pane_open = settings.pane_open;
-		theme::install(&cc.egui_ctx, &settings.look, settings.density);
+		theme::install(ctx, &settings.look, settings.density);
 		crate::audio::set_volume(settings.volume);
 		let mut shell = Shell {
 			handed_drag: false,
 			extract_bar: forms::ExtractBar::new(settings.out.clone()),
 			settings,
+			writes: Default::default(),
+			launcher: open::Launcher::new(ctx.clone()),
 			section: Section::Browse,
-			system_dark: cc.egui_ctx.theme() == egui::Theme::Dark,
+			system_dark: ctx.theme() == egui::Theme::Dark,
 			rail_open: true,
 			details_open: pane_open,
 			archive: None,
@@ -302,19 +320,24 @@ impl Shell {
 			contents: contents::Contents::default(),
 			open_error: None,
 			loading: None,
+			resolving: None,
+			recent: Default::default(),
 			filter: String::new(),
 			folder_key: String::new(),
 			folder_names: Vec::new(),
 			items: Vec::new(),
+			shown_totals: Totals::default(),
+			selected_totals: Totals::default(),
 			sort: None,
 			scroll_to: None,
 			focus: None,
 			selection: BTreeSet::new(),
-			preview: None,
+			preview: Default::default(),
 			detail_tab: DetailTab::Preview,
 			job: None,
 			form_scan: None,
-			log: Vec::new(),
+			log: VecDeque::new(),
+			log_errors: 0,
 			log_selected: BTreeSet::new(),
 			log_anchor: None,
 			log_open: false,
@@ -337,12 +360,12 @@ impl Shell {
 			last_window_save: Instant::now() - Duration::from_secs(5),
 		};
 		match path {
-			Some(path) => shell.open(&cc.egui_ctx, path),
-			None if shell.settings.reopen => shell.reopen_last(&cc.egui_ctx),
+			Some(path) => shell.open(ctx, path),
+			None if shell.settings.reopen => shell.reopen_last(ctx),
 			None => {}
 		}
 		#[cfg(debug_assertions)]
-		shell.debug_setup(&cc.egui_ctx);
+		shell.debug_setup(ctx);
 		shell
 	}
 
@@ -378,8 +401,8 @@ impl Shell {
 		let filter = parts.next().unwrap_or_default().to_owned();
 		let row = parts.next().and_then(|row| row.parse::<usize>().ok());
 		// The archive loads on a thread; wait for it here, it is a debug aid.
-		while self.loading.is_some() {
-			self.poll();
+		while self.loading.is_some() || self.resolving.is_some() {
+			self.poll(ctx);
 			std::thread::sleep(Duration::from_millis(20));
 		}
 		self.filter = filter;
@@ -393,47 +416,50 @@ impl Shell {
 	/// Opens what was open when the app last closed: the last archive or folder, and the archive inside that
 	/// folder if one was open. Nothing when it is gone, so the start screen shows instead.
 	fn reopen_last(&mut self, ctx: &egui::Context) {
-		let Some(last) = self.settings.recent.first().cloned().filter(|path| path.exists()) else {
-			return;
-		};
-		if !last.is_dir() {
-			self.open(ctx, last);
-			return;
-		}
-		let archive = self
-			.settings
-			.last_archive
-			.clone()
-			.filter(|path| path.starts_with(&last) && path.is_file());
-		self.open_folder(ctx, last, archive.as_deref());
-		if let Some(path) = archive {
-			self.open_archive(ctx, path);
+		if let Some(path) = self.settings.recent.first() {
+			self.resolve(ctx, folder::Request::Restore(path.clone(), self.settings.last_archive.clone()));
 		}
 	}
 
-	/// Opens an archive or a folder, whichever the path is.
 	fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
-		self.section = Section::Browse;
-		if path.is_dir() {
-			self.open_folder(ctx, path, None);
-		} else {
-			self.open_archive_in_tree(ctx, path);
-		}
+		self.resolve(ctx, folder::Request::Open(path));
 	}
 
-	/// An archive opened on its own opens inside the folder tree around it (see `folder::tree_root`), so `..` leads
-	/// on to its neighbours. The archive, not that folder, is what the recent list keeps.
-	fn open_archive_in_tree(&mut self, ctx: &egui::Context, path: PathBuf) {
-		self.stop_form_scan();
+	fn resolve(&mut self, ctx: &egui::Context, request: folder::Request) {
+		let (send, receive) = std::sync::mpsc::channel();
+		self.resolving = Some(receive);
+		let ctx = ctx.clone();
+		std::thread::spawn(move || {
+			if send.send(request.resolve()).is_ok() {
+				ctx.request_repaint();
+			}
+		});
+	}
+
+	fn navigate(&mut self, ctx: &egui::Context, target: folder::Destination) {
+		self.section = Section::Browse;
 		self.close_archive();
 		self.open_error = None;
-		let root = folder::tree_root(&path);
-		self.folder = Some(FolderView::open(ctx, root, Some(&path)));
-		self.remember(&path);
-		self.open_archive(ctx, path);
+		match target {
+			folder::Destination::Archive(path, root) => {
+				self.folder = Some(FolderView::open(ctx, root, Some(&path)));
+				self.remember(&path);
+				self.open_archive(ctx, path);
+			}
+			folder::Destination::Folder(path, archive) => {
+				self.log_line(false, format!("opened folder {}", path.display()));
+				self.remember(&path);
+				self.contents = contents::Contents::default();
+				self.folder = Some(FolderView::open(ctx, path, archive.as_deref()));
+				if let Some(path) = archive {
+					self.open_archive(ctx, path);
+				}
+			}
+		}
 	}
 
 	fn open_archive(&mut self, ctx: &egui::Context, path: PathBuf) {
+		self.resolving = None;
 		crate::last_browse(&path, None);
 		self.stop_form_scan();
 		let (sender, receiver) = std::sync::mpsc::channel();
@@ -447,16 +473,6 @@ impl Shell {
 		self.open_error = None;
 	}
 
-	fn open_folder(&mut self, ctx: &egui::Context, path: PathBuf, archive: Option<&Path>) {
-		self.stop_form_scan();
-		self.close_archive();
-		self.open_error = None;
-		self.log_line(false, format!("opened folder {}", path.display()));
-		self.remember(&path);
-		self.contents = contents::Contents::default();
-		self.folder = Some(FolderView::open(ctx, path, archive));
-	}
-
 	fn close_archive(&mut self) {
 		self.stop_form_scan();
 		self.archive = None;
@@ -468,13 +484,19 @@ impl Shell {
 		self.folder_names.clear();
 		self.items.clear();
 		if self.settings.last_archive.take().is_some() {
-			self.settings.save();
+			self.save_settings();
 		}
+	}
+
+	fn save_settings(&self) {
+		let settings = self.settings.clone();
+		self.writes.submit(move || settings.save());
 	}
 
 	fn remember(&mut self, path: &Path) {
 		self.settings.remember(path);
-		self.settings.save();
+		self.recent.retain(&self.settings.recent);
+		self.save_settings();
 	}
 
 	/// The preview's slider sets the volume; it is stored once the button is let go, not on every step of a drag.
@@ -482,13 +504,13 @@ impl Shell {
 		let volume = crate::audio::volume();
 		if volume != self.settings.volume && !ctx.input(|i| i.pointer.any_down()) {
 			self.settings.volume = volume;
-			self.settings.save();
+			self.save_settings();
 		}
 	}
 
 	fn forget_recent(&mut self, path: &Path) {
 		self.settings.recent.retain(|known| known != path);
-		self.settings.save();
+		self.save_settings();
 	}
 
 	fn stop_form_scan(&mut self) {
@@ -524,6 +546,7 @@ impl Shell {
 			items.extend(files.into_iter().map(Item::Entry));
 			items
 		};
+		self.shown_totals = Totals::shown(archive, &self.items);
 		if let Some((col, descending)) = self.sort {
 			sort_items(&mut self.items, archive, col, descending);
 		}
@@ -559,31 +582,18 @@ impl Shell {
 	fn clear_selection(&mut self) {
 		self.focus = None;
 		self.selection.clear();
-		self.preview = None;
-	}
-
-	fn load_preview(&self, ctx: &egui::Context, index: usize) -> Option<(usize, preview::Preview)> {
-		let archive = self.archive.as_ref()?;
-		let entry = archive.reader.entries().get(index)?;
-		let row = archive.rows.get(index)?;
-		crate::last_browse(&archive.path, Some(&row.name));
-		Some((index, preview::load(ctx, &archive.reader, entry, &row.name)))
+		self.preview.clear();
 	}
 
 	fn open_entry(&mut self, index: usize, mode: open::Mode) {
-		let result = match &self.archive {
-			Some(archive) => match (archive.reader.entries().get(index), archive.rows.get(index)) {
-				(Some(entry), Some(row)) => open::launch(&archive.reader, entry, &row.name, mode),
-				_ => return,
-			},
-			None => return,
-		};
-		if let Err(error) = result {
-			self.log_line(true, error);
-			self.log_open = true;
+		if let Some(archive) = &self.archive && index < archive.rows.len() {
+			let reader = Arc::clone(&archive.reader);
+			self.launcher.submit(move || {
+				let entry = &reader.entries()[index];
+				open::launch(&reader, entry, &entry.name_lossy(), mode)
+			});
 		}
 	}
-
 
 	fn start_verify(&mut self) {
 		let deep = self.verify_form.deep;
@@ -623,6 +633,7 @@ impl Shell {
 			previous.progress.cancel();
 		}
 		self.job_problems.clear();
+		self.report_wrap = WrapCache::default();
 		self.job_lines_cleared = false;
 		self.log_push(LogLine {
 			at: clock::Stamp::now(),
@@ -645,13 +656,17 @@ impl Shell {
 	}
 
 	fn log_push(&mut self, line: LogLine) {
-		self.log.push(line);
+		self.log_errors += usize::from(line.error);
+		self.log.push_back(line);
 		if self.log.len() > LOG_LIMIT {
-			let excess = self.log.len() - LOG_LIMIT;
-			self.log.drain(..excess);
+			let old = self.log.pop_front().unwrap();
+			self.log_errors -= usize::from(old.error);
+			self.log_wrap.tops.pop_front();
 			// The picked lines move up with the rest; those dropped are gone.
-			self.log_selected = self.log_selected.iter().filter_map(|i| i.checked_sub(excess)).collect();
-			self.log_anchor = self.log_anchor.and_then(|i| i.checked_sub(excess));
+			if !self.log_selected.is_empty() {
+				self.log_selected = self.log_selected.iter().filter_map(|i| i.checked_sub(1)).collect();
+			}
+			self.log_anchor = self.log_anchor.and_then(|i| i.checked_sub(1));
 		}
 	}
 
@@ -703,10 +718,27 @@ impl Shell {
 		}
 		self.settings.window = Some(current);
 		self.last_window_save = Instant::now();
-		self.settings.save();
+		self.save_settings();
 	}
 
-	fn poll(&mut self) {
+	fn poll(&mut self, ctx: &egui::Context) {
+		while let Ok(error) = self.launcher.errors.try_recv() {
+			self.log_line(true, error);
+			self.log_open = true;
+		}
+		if let Some(receiver) = &self.resolving {
+			match receiver.try_recv() {
+				Ok(Some(target)) => {
+					self.resolving = None;
+					self.navigate(ctx, target);
+				}
+				Err(TryRecvError::Empty) => {}
+				_ => self.resolving = None,
+			}
+		}
+		if let Some(folder) = &mut self.folder {
+			folder.poll(ctx);
+		}
 		let mut loaded = None;
 		if let Some(loading) = &self.loading {
 			match loading.receiver.try_recv() {
@@ -720,11 +752,12 @@ impl Shell {
 		if let Some(result) = loaded {
 			let path = self.loading.take().map(|loading| loading.path);
 			match result {
-				Ok(archive) => {
+				Ok(mut archive) => {
 					self.close_archive();
 					self.form_scan = Some(jobs::scan_forms(
+						ctx.clone(),
 						Arc::clone(&archive.reader),
-						archive.xml_entries.clone(),
+						std::mem::take(&mut archive.xml_entries),
 						Arc::clone(&archive.forms),
 					));
 					let opened = archive.path.clone();
@@ -742,14 +775,14 @@ impl Shell {
 						self.remember(&opened);
 					} else {
 						self.settings.last_archive = Some(opened);
-						self.settings.save();
+						self.save_settings();
 					}
 				}
 				Err(error) => {
 					if let Some(path) = path {
 						// A recent entry that no longer opens is not worth offering again.
 						self.settings.recent.retain(|known| *known != path);
-						self.settings.save();
+						self.save_settings();
 					}
 					self.pending_reveal = None;
 					self.open_error = Some(error);
@@ -776,7 +809,7 @@ impl Shell {
 
 		let mut events = Vec::new();
 		let mut problems = Vec::new();
-		if let Some(job) = &self.job {
+		if let Some(job) = &self.job && !job.finished {
 			while let Ok(event) = job.events.try_recv() {
 				events.push(event);
 			}
@@ -812,11 +845,8 @@ impl Shell {
 				.collect()
 		});
 		// A folder or a .pak opens; anything else dropped is ignored rather than reported as a broken archive.
-		if let Some(path) = dropped
-			.into_iter()
-			.find(|path| path.is_dir() || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pak")))
-		{
-			self.open(ctx, path);
+		if !dropped.is_empty() {
+			self.resolve(ctx, folder::Request::Drop(dropped));
 		}
 	}
 
@@ -1025,7 +1055,7 @@ impl Shell {
 						},
 					);
 					ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-						let errors = self.log.iter().filter(|line| line.error).count();
+						let errors = self.log_errors;
 						let hint = if self.log_open { "Hide the log" } else { "Everything that happened, with the time it happened at" };
 						if log_button(ui, &pal, self.log_open, errors).on_hover_text(hint).clicked() {
 							self.log_open.toggle();
@@ -1203,7 +1233,7 @@ impl Shell {
 								.file_name()
 								.map(|name| name.to_string_lossy().into_owned())
 								.unwrap_or_else(|| path.display().to_string());
-							let kind = if path.is_dir() { "folder" } else { "archive" };
+							let kind = if self.recent.kind(ui.ctx(), path) == Some(true) { "folder" } else { "archive" };
 							match distinct {
 								Some(tail) => format!("{name}  ·  {tail}  ·  {kind}"),
 								None => format!("{name}  ·  {kind}"),
@@ -1225,7 +1255,7 @@ impl Shell {
 							// entries left-aligned and the × in one column.
 							let response = ui
 								.add_enabled(
-									path.exists(),
+									self.recent.kind(ui.ctx(), path).is_some(),
 									egui::Button::new((egui::WidgetText::from(text), egui::Atom::grow()))
 										.frame_when_inactive(false)
 										.min_size(Vec2::new(entry_width, 0.0)),
@@ -1266,7 +1296,7 @@ impl Shell {
 	fn close_pane(&mut self) {
 		self.details_open = false;
 		self.settings.pane_open = false;
-		self.settings.save();
+		self.save_settings();
 	}
 
 	fn pane_layout(&mut self, ui: &mut egui::Ui, pal: &Palette, full: Rect) -> (Rect, Option<Rect>, bool) {
@@ -1330,7 +1360,7 @@ impl Shell {
 			if folded_pane(ui, pal, strip, beside).clicked() {
 				self.details_open = true;
 				self.settings.pane_open = true;
-				self.settings.save();
+				self.save_settings();
 			}
 		}
 		if let Some((gap, beside)) = gap {
@@ -1356,7 +1386,7 @@ impl Shell {
 				}
 			}
 			if response.drag_stopped() {
-				self.settings.save();
+				self.save_settings();
 			}
 		}
 
@@ -1380,6 +1410,7 @@ impl Shell {
 		});
 		if select_all {
 			self.selection = self.items.iter().filter_map(Item::key).collect();
+			self.selected_totals = self.shown_totals;
 		}
 		if step != 0 {
 			self.step_focus(step);
@@ -1435,11 +1466,8 @@ impl Shell {
 			Some(RowKey::Entry(index)) => Some(*index),
 			_ => None,
 		};
-		let wanted = focused_entry.filter(|_| self.details_open && self.selection.len() <= 1);
-		if self.preview.as_ref().map(|(built, _)| *built) != wanted {
-			// Release the previous mesh or texture before decoding its replacement.
-			self.preview = None;
-			self.preview = wanted.and_then(|index| self.load_preview(ui.ctx(), index));
+		if focused_entry.is_none() || !self.details_open || self.selection.len() > 1 {
+			self.preview.clear();
 		}
 		let full = ui.available_rect_before_wrap();
 		let (table_rect, details_rect, beside) = self.pane_layout(ui, pal, full);
@@ -1491,12 +1519,11 @@ impl Shell {
 					egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
 						match (focused_entry, self.selection.len()) {
 							(Some(index), 0 | 1) => {
-								let preview = self.preview.as_ref().map(|(_, preview)| preview);
 								let columns = if beside { 2 } else { 4 };
-								details(ui, archive, index, columns, preview, &mut close_details, &mut detail_tab);
+								details(ui, archive, index, columns, &mut self.preview, &mut close_details, &mut detail_tab);
 							}
-							(_, 0) => overview(ui, archive, &self.folder_key, &self.items, pal, &mut close_details),
-							_ => multi_details(ui, archive, &self.selection, pal, &mut close_details),
+							(_, 0) => overview(ui, archive, &self.folder_key, self.shown_totals, pal, &mut close_details),
+							_ => multi_details(ui, self.selected_totals, &self.selection, pal, &mut close_details),
 						}
 					});
 				});
@@ -1601,7 +1628,7 @@ impl Shell {
 					*action = WorkspaceAction::OpenInFolder(path);
 				}
 				Some(contents::Action::Open(index, mode)) => {
-					if let Err(error) = self.contents.launch(index, mode) {
+					if let Err(error) = self.contents.launch(&self.launcher, index, mode) {
 						self.log_line(true, error);
 						self.log_open = true;
 					}
@@ -1622,11 +1649,7 @@ impl Shell {
 		let Some(key) = self.items.get(index).and_then(Item::key) else {
 			return;
 		};
-		let anchor = self
-			.focus
-			.as_ref()
-			.and_then(|focus| self.items.iter().position(|item| item.key().as_ref() == Some(focus)));
-		if shift && let Some(from) = anchor {
+		if shift && let Some(focus) = &self.focus && let Some(from) = self.items.iter().position(|item| item.matches(focus)) {
 			let (low, high) = if from <= index { (from, index) } else { (index, from) };
 			self.selection = self.items[low..=high].iter().filter_map(Item::key).collect();
 		} else if ctrl {
@@ -1637,25 +1660,29 @@ impl Shell {
 			self.selection.clear();
 			self.selection.insert(key.clone());
 		}
+		if let Some(archive) = &self.archive {
+			self.selected_totals = if self.selection.len() == 1 && self.selection.contains(&key) {
+				Totals::shown(archive, &self.items[index..=index])
+			} else {
+				Totals::selected(archive, &self.selection)
+			};
+		}
 		self.focus = Some(key);
 	}
 
 	/// Arrow keys: the next or previous row with something to pick, the way up skipped, kept in view.
 	fn step_focus(&mut self, step: i32) {
-		let keyed: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].key().is_some()).collect();
-		if keyed.is_empty() {
+		let first = usize::from(matches!(self.items.first(), Some(Item::Up)));
+		if first >= self.items.len() {
 			return;
 		}
-		let current = self
-			.focus
-			.as_ref()
-			.and_then(|focus| keyed.iter().position(|&i| self.items[i].key().as_ref() == Some(focus)));
-		let next = match current {
-			Some(at) => (at as i32 + step).clamp(0, keyed.len() as i32 - 1) as usize,
-			None if step > 0 => 0,
-			None => keyed.len() - 1,
+		let last = self.items.len() - 1;
+		let current = self.focus.as_ref().and_then(|focus| self.items.iter().position(|item| item.matches(focus)));
+		let index = match current {
+			Some(at) => at.saturating_add_signed(step as isize).clamp(first, last),
+			None if step > 0 => first,
+			None => last,
 		};
-		let index = keyed[next];
 		self.pick_row(Pick {
 			index,
 			ctrl: false,
@@ -1718,7 +1745,7 @@ impl Shell {
 		let out = self.extract_bar.out.clone()?;
 		if self.settings.out.as_ref() != Some(&out) {
 			self.settings.out = Some(out.clone());
-			self.settings.save();
+			self.save_settings();
 		}
 		Some(jobs::ExtractRequest {
 			out,
@@ -1795,13 +1822,14 @@ impl Shell {
 								.clicked()
 							{
 								self.settings.recent.clear();
-								self.settings.save();
+								self.save_settings();
 							}
 						});
 					});
 					let recent = self.settings.recent.clone();
 					for (path, distinct) in recent.iter().zip(distinct_parents(&recent)) {
-						match recent_row(ui, pal, path, distinct.as_deref()) {
+						let kind = self.recent.kind(ui.ctx(), path);
+						match recent_row(ui, pal, path, kind, distinct.as_deref()) {
 							RecentClick::Open => *action = WorkspaceAction::Open(path.clone()),
 							RecentClick::Forget => self.forget_recent(path),
 							RecentClick::None => {}
@@ -1951,16 +1979,16 @@ impl Shell {
 		if look != self.settings.look {
 			self.settings.look = look;
 			theme::apply(ui.ctx(), &look);
-			self.settings.save();
+			self.save_settings();
 		}
 		if reopen != self.settings.reopen {
 			self.settings.reopen = reopen;
-			self.settings.save();
+			self.save_settings();
 		}
 		if density != self.settings.density {
 			self.settings.density = density;
 			theme::set_density(ui.ctx(), density);
-			self.settings.save();
+			self.save_settings();
 		}
 	}
 
@@ -2143,7 +2171,8 @@ impl Shell {
 					ui,
 					&mut self.report_wrap,
 					(kind as u8, "report"),
-					lines,
+					lines.len(),
+					&|i| lines[i].rule,
 					60.0,
 					false,
 					&line,
@@ -2198,22 +2227,19 @@ impl Shell {
 	/// from its reader; another is opened for this.
 	fn launch_from(&mut self, path: &Path, name: &str) {
 		let mode = if aionpak_commons::xml::is_xml_name(name) { open::Mode::Text } else { open::Mode::Raw };
-		let reader = match &self.archive {
-			Some(archive) if archive.path == path => Ok(Arc::clone(&archive.reader)),
-			_ => aionpak_commons::pak::PakReader::open(path).map(Arc::new).map_err(|e| format!("{}: {e}", path.display())),
-		};
-		let result = reader.and_then(|reader| {
-			let entry = reader
-				.entries()
-				.iter()
+		let reader = self.archive.as_ref().filter(|a| a.path == path).map(|a| Arc::clone(&a.reader));
+		let path = path.to_owned();
+		let name = name.to_owned();
+		self.launcher.submit(move || {
+			let reader = match reader {
+				Some(reader) => reader,
+				None => Arc::new(aionpak_commons::pak::PakReader::open(&path).map_err(|e| format!("{}: {e}", path.display()))?),
+			};
+			let entry = reader.entries().iter()
 				.find(|entry| aionpak_commons::names::to_text(&entry.name) == name)
 				.ok_or_else(|| format!("{name}: no longer in {}", path.display()))?;
-			open::launch(&reader, entry, name, mode)
+			open::launch(&reader, entry, &name, mode)
 		});
-		if let Err(error) = result {
-			self.log_line(true, error);
-			self.log_open = true;
-		}
 	}
 
 	fn search_ui(&mut self, ui: &mut egui::Ui) {
@@ -2340,7 +2366,8 @@ impl Shell {
 					ui,
 					&mut self.log_wrap,
 					"log",
-					log,
+					log.len(),
+					&|i| log[i].rule,
 					196.0,
 					true,
 					&line,
@@ -2380,6 +2407,8 @@ impl Shell {
 		}
 		if clear {
 			self.log.clear();
+			self.log_errors = 0;
+			self.log_wrap = WrapCache::default();
 			self.log_selected.clear();
 			self.log_anchor = None;
 			self.job_lines_cleared = self.job.is_some();
@@ -2423,7 +2452,7 @@ impl eframe::App for Shell {
 		let pal = theme::pal(ui.ctx());
 		ui.painter().rect_filled(ui.max_rect(), 0.0, pal.bg);
 
-		self.poll();
+		self.poll(ui.ctx());
 		self.save_volume(ui.ctx());
 		self.accept_drops(ui.ctx());
 		self.shortcuts(ui.ctx());
@@ -2467,7 +2496,7 @@ impl eframe::App for Shell {
 		self.handed_drag |= resize_handles(ui);
 		window_border(ui);
 
-		if self.loading.is_some() || self.busy() || self.form_scan.is_some() {
+		if self.resolving.is_some() || self.loading.is_some() || self.busy() || self.form_scan.is_some() {
 			ui.ctx().request_repaint_after(Duration::from_millis(60));
 		}
 		pointing_hand(ui.ctx());
@@ -2557,10 +2586,8 @@ fn relative(text: &str, base: Option<&Path>) -> String {
 #[derive(Default)]
 struct WrapCache {
 	width: f32,
-	/// Identifies the lines measured: their slice, and its first line, which moves when the log drops old lines.
-	key: (usize, usize),
-	/// Top of every line, then the total height.
-	tops: Vec<f32>,
+	/// Absolute offsets let a rolling log evict the oldest line without measuring the others again.
+	tops: VecDeque<f64>,
 }
 
 const LINE_PREFIX_GAP: f32 = 12.0;
@@ -2576,7 +2603,8 @@ fn wrapped_list(
 	ui: &mut egui::Ui,
 	cache: &mut WrapCache,
 	id: impl std::hash::Hash + std::fmt::Debug,
-	lines: &[LogLine],
+	count: usize,
+	rule_at: &dyn Fn(usize) -> bool,
 	prefix_width: f32,
 	stick_to_bottom: bool,
 	line: &dyn Fn(usize) -> (String, Color32, String, Color32),
@@ -2584,24 +2612,22 @@ fn wrapped_list(
 	// `Some`: lines are picked for copying (shaded when picked, Copy in their context menu) rather than followed.
 	picked: Option<&dyn Fn(usize) -> bool>,
 ) -> Option<LineEvent> {
-	let count = lines.len();
 	let font = FontId::new(12.0, FontFamily::Monospace);
 	let width = (ui.available_width() - prefix_width - LINE_PREFIX_GAP - 14.0).max(80.0);
-	let key = (lines.as_ptr() as usize, lines.first().map_or(0, |line| line.text.as_ptr() as usize));
-	if (cache.width - width).abs() > 0.5 || cache.key != key || cache.tops.len() > count + 1 || cache.tops.is_empty() {
+	if (cache.width - width).abs() > 0.5 || cache.tops.len() > count + 1 || cache.tops.is_empty() {
 		cache.width = width;
-		cache.key = key;
 		cache.tops.clear();
-		cache.tops.push(0.0);
+		cache.tops.push_back(0.0);
 	}
 	while cache.tops.len() <= count {
 		let (_, _, text, color) = line(cache.tops.len() - 1);
 		let height = ui.fonts_mut(|fonts| fonts.layout(text, font.clone(), color, width).size().y);
-		let top = cache.tops.last().copied().unwrap_or(0.0);
-		let rule = if lines[cache.tops.len() - 1].rule { RULE_SPACE } else { 0.0 };
-		cache.tops.push(top + rule + height.max(14.0) + LINE_GAP);
+		let top = cache.tops.back().copied().unwrap_or(0.0);
+		let rule = if rule_at(cache.tops.len() - 1) { RULE_SPACE } else { 0.0 };
+		cache.tops.push_back(top + f64::from(rule + height.max(14.0) + LINE_GAP));
 	}
-	let total = cache.tops[count];
+	let base = cache.tops[0];
+	let total = (cache.tops[count] - base) as f32;
 	let pal = theme::pal(ui.ctx());
 	let mut event = None;
 	egui::ScrollArea::vertical()
@@ -2612,17 +2638,17 @@ fn wrapped_list(
 			ui.set_height(total);
 			let origin = ui.max_rect().min;
 			let full_width = ui.max_rect().width();
-			let first = cache.tops.partition_point(|top| *top <= viewport.min.y).saturating_sub(1);
+			let first = cache.tops.partition_point(|top| *top <= base + f64::from(viewport.min.y)).saturating_sub(1);
 			for i in first..count {
-				let top = cache.tops[i];
+				let top = (cache.tops[i] - base) as f32;
 				if top > viewport.max.y {
 					break;
 				}
-				let rule = lines[i].rule;
+				let rule = rule_at(i);
 				let space = if rule { RULE_SPACE } else { 0.0 };
 				let row = Rect::from_min_size(
 					origin + Vec2::new(0.0, top + space),
-					Vec2::new(full_width, cache.tops[i + 1] - top - space - LINE_GAP / 2.0),
+					Vec2::new(full_width, (cache.tops[i + 1] - cache.tops[i]) as f32 - space - LINE_GAP / 2.0),
 				);
 				let is_picked = picked.is_some_and(|picked| picked(i));
 				if is_picked {
@@ -3080,7 +3106,7 @@ enum RecentClick {
 	Forget,
 }
 
-fn recent_row(ui: &mut egui::Ui, pal: &Palette, path: &Path, distinct: Option<&str>) -> RecentClick {
+fn recent_row(ui: &mut egui::Ui, pal: &Palette, path: &Path, directory: Option<bool>, distinct: Option<&str>) -> RecentClick {
 	let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
 	// The × to forget the entry shows while the row is under the pointer; it sits on top of the row, so it takes
 	// the click there.
@@ -3098,8 +3124,8 @@ fn recent_row(ui: &mut egui::Ui, pal: &Palette, path: &Path, distinct: Option<&s
 	if hot && !on_forget {
 		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
 	}
-	let exists = path.exists();
-	let kind = if path.is_dir() { icons::Kind::Folder } else { icons::Kind::Archive };
+	let exists = directory.is_some();
+	let kind = if directory == Some(true) { icons::Kind::Folder } else { icons::Kind::Archive };
 	let icon = Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(14.0));
 	icons::file_icon(
 		&mut ui.new_child(egui::UiBuilder::new().max_rect(icon)),
@@ -3438,16 +3464,71 @@ fn breadcrumb(
 	jump
 }
 
-/// The entries behind a set of rows, each once: a folder stands for everything in it.
-fn expand<'a>(archive: &'a Archive, keys: impl Iterator<Item = &'a RowKey> + 'a) -> impl Iterator<Item = usize> + 'a {
-	let mut seen = HashSet::new();
-	keys.flat_map(move |key| -> Vec<usize> {
-		match key {
-			RowKey::Entry(index) => vec![*index],
-			RowKey::Folder(folder) => browse::under(&archive.rows, folder).collect(),
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Totals {
+	count: u64,
+	size: u64,
+	packed: u64,
+}
+
+impl Totals {
+	fn add(&mut self, row: &browse::Row) {
+		self.count += 1;
+		self.size += u64::from(row.size);
+		self.packed += u64::from(row.packed);
+	}
+
+	fn shown(archive: &Archive, items: &[Item]) -> Self {
+		let mut total = Self::default();
+		for item in items {
+			match item {
+				Item::Up => {}
+				Item::Entry(i) => total.add(&archive.rows[*i]),
+				Item::Folder(folder) => {
+					total.count += folder.files;
+					total.size += folder.size;
+					total.packed += folder.packed;
+				}
+			}
 		}
-	})
-	.filter(move |index| seen.insert(*index))
+		total
+	}
+
+	fn selected(archive: &Archive, keys: &BTreeSet<RowKey>) -> Self {
+		let mut total = Self::default();
+		for i in expand(archive, keys.iter()) {
+			total.add(&archive.rows[i]);
+		}
+		total
+	}
+}
+
+/// Filtering can leave both a folder and one of its files selected. Visit each entry at most once.
+fn expand<'a>(archive: &'a Archive, keys: impl Iterator<Item = &'a RowKey>) -> impl Iterator<Item = usize> + 'a {
+	let mut folders = HashSet::new();
+	let mut files = HashSet::new();
+	for key in keys {
+		match key {
+			RowKey::Entry(i) => files.insert(*i),
+			RowKey::Folder(path) => folders.insert(path.as_str()),
+		};
+	}
+	let mut indices = Vec::new();
+	if folders.is_empty() {
+		indices.extend(files);
+	} else if folders.len() == 1 && files.is_empty() {
+		indices.extend(browse::under(&archive.rows, folders.into_iter().next().unwrap()));
+	} else {
+		for (i, row) in archive.rows.iter().enumerate() {
+			if row.is_dir {
+				continue;
+			}
+			if files.contains(&i) || row.name_lower.match_indices('/').any(|(end, _)| folders.contains(&row.name_lower[..=end])) {
+				indices.push(i);
+			}
+		}
+	}
+	indices.into_iter()
 }
 
 /// What the archive table draws.
@@ -3484,14 +3565,16 @@ fn sort_items(items: &mut [Item], archive: &Archive, col: Col, descending: bool)
 				Col::Packed => x.packed.cmp(&y.packed),
 				Col::Ratio => ratio(x.size, x.packed).total_cmp(&ratio(y.size, y.packed)),
 				Col::Form => x.files.cmp(&y.files),
-				Col::Name | Col::Date | Col::Crc => x.name.to_lowercase().cmp(&y.name.to_lowercase()),
+				Col::Name | Col::Date | Col::Crc => x.key.trim_end_matches('/').cmp(y.key.trim_end_matches('/')),
 			},
 			(Item::Entry(i), Item::Entry(j)) => {
 				let (x, y) = (&archive.rows[*i], &archive.rows[*j]);
 				match col {
 					Col::Name => {
-						let name = |r: &browse::Row| r.name_lower.rsplit('/').next().unwrap_or(&r.name_lower).to_owned();
-						name(x).cmp(&name(y))
+						fn name(r: &browse::Row) -> &str {
+							r.name_lower.rsplit('/').next().unwrap_or_default()
+						}
+						name(x).cmp(name(y))
 					}
 					Col::Size => x.size.cmp(&y.size),
 					Col::Packed => x.packed.cmp(&y.packed),
@@ -3861,7 +3944,7 @@ fn details(
 	archive: &Archive,
 	index: usize,
 	columns: usize,
-	preview: Option<&preview::Preview>,
+	pane: &mut preview::Pane,
 	close: &mut bool,
 	tab: &mut DetailTab,
 ) {
@@ -3888,6 +3971,7 @@ fn details(
 	);
 	ui.add_space(8.0);
 
+	let preview = pane.update(ui.ctx(), archive, index, *tab);
 	match tab {
 		DetailTab::Preview => match preview {
 			Some(preview) => {
@@ -3903,7 +3987,7 @@ fn details(
 				}
 			}
 			None => {
-				ui.label(theme::note(&pal, "No preview for this entry."));
+				ui.label(theme::note(&pal, "Loading preview…"));
 			}
 		},
 		DetailTab::Metadata => {
@@ -3958,23 +4042,15 @@ fn details(
 		DetailTab::Hex => match preview {
 			Some(preview) => preview::show_hex(ui, preview),
 			None => {
-				ui.label(theme::note(&pal, "No bytes to show."));
+				ui.label(theme::note(&pal, "Reading bytes…"));
 			}
 		},
 	}
 }
 
-/// The details pane for a folder or several rows: how many files they stand for and their size.
 /// The pane with nothing picked: what the folder shown holds, and how to pick.
-fn overview(ui: &mut egui::Ui, archive: &Archive, folder_key: &str, items: &[Item], pal: &Palette, close: &mut bool) {
-	let keys: Vec<RowKey> = items.iter().filter_map(Item::key).collect();
-	let (mut count, mut size, mut packed) = (0u64, 0u64, 0u64);
-	for index in expand(archive, keys.iter()) {
-		let row = &archive.rows[index];
-		count += 1;
-		size += row.size as u64;
-		packed += row.packed as u64;
-	}
+fn overview(ui: &mut egui::Ui, archive: &Archive, folder_key: &str, totals: Totals, pal: &Palette, close: &mut bool) {
+	let Totals { count, size, packed } = totals;
 	let name = match folder_key.trim_end_matches('/').rsplit('/').next() {
 		Some(name) if !name.is_empty() => format!("{name}/"),
 		_ => Archive::file_name(archive),
@@ -3995,14 +4071,8 @@ fn overview(ui: &mut egui::Ui, archive: &Archive, folder_key: &str, items: &[Ite
 	));
 }
 
-fn multi_details(ui: &mut egui::Ui, archive: &Archive, selection: &BTreeSet<RowKey>, pal: &Palette, close: &mut bool) {
-	let (mut count, mut size, mut packed) = (0u64, 0u64, 0u64);
-	for index in expand(archive, selection.iter()) {
-		let row = &archive.rows[index];
-		count += 1;
-		size += row.size as u64;
-		packed += row.packed as u64;
-	}
+fn multi_details(ui: &mut egui::Ui, totals: Totals, selection: &BTreeSet<RowKey>, pal: &Palette, close: &mut bool) {
+	let Totals { count, size, packed } = totals;
 	let title = match selection.iter().next() {
 		Some(RowKey::Folder(key)) if selection.len() == 1 => {
 			let name = key.trim_end_matches('/').rsplit('/').next().unwrap_or(key);

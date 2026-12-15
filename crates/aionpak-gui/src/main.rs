@@ -18,6 +18,7 @@ mod search_view;
 mod settings;
 mod theme;
 mod units;
+mod worker;
 
 use settings::Settings;
 use std::path::{Path, PathBuf};
@@ -202,6 +203,6 @@ fn run(path: Option<PathBuf>, renderer: eframe::Renderer) -> eframe::Result {
 	eframe::run_native(
 		"aionpak",
 		options,
-		Box::new(move |cc| Ok(Box::new(app::Shell::new(cc, settings, path)))),
+		Box::new(move |cc| Ok(Box::new(app::Shell::new(&cc.egui_ctx, settings, path)))),
 	)
 }

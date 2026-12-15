@@ -6,6 +6,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
+/// Read just the requested uncompressed prefix. Full reads still validate size and CRC.
+pub fn prefix(reader: &PakReader, entry: &aionpak_commons::pak::Entry, limit: usize) -> Result<Vec<u8>, String> {
+	use std::io::Read;
+	let (head, tail) = reader.split(entry).map_err(|e| e.to_string())?;
+	let mut stream = head.as_slice().chain(tail);
+	let mut bytes = vec![0; limit.min(entry.size as usize)];
+	if entry.method == aionpak_commons::pak::METHOD_DEFLATE {
+		flate2::bufread::DeflateDecoder::new(stream).read_exact(&mut bytes)
+	} else {
+		stream.read_exact(&mut bytes)
+	}
+	.map_err(|e| format!("{}: {e}", entry.name_lossy()))?;
+	Ok(bytes)
+}
+
 pub struct Archive {
 	pub path: PathBuf,
 	pub reader: Arc<PakReader>,

@@ -3,8 +3,7 @@
 //! Linux (PipeWire serves it too), the waveOut functions of winmm on Windows.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Longer sounds are cut: the preview is for listening in, and an ambient loop of ten minutes would take 100 MB.
 const MAX_SECONDS: u64 = 180;
@@ -43,7 +42,8 @@ struct Playing {
 	stop: Arc<AtomicBool>,
 	/// Milliseconds played so far, kept by the output thread; `u64::MAX` once it is over.
 	played: Arc<AtomicU64>,
-	started: Instant,
+	from: f32,
+	error: Arc<OnceLock<String>>,
 }
 
 impl Clip {
@@ -56,16 +56,18 @@ impl Clip {
 	pub fn position(&self) -> Option<f32> {
 		let guard = self.playing.lock().unwrap();
 		let playing = guard.as_ref()?;
-		let played = playing.played.load(Relaxed);
+		let played = playing.played.load(std::sync::atomic::Ordering::Acquire);
 		if played == u64::MAX {
 			return None;
 		}
-		// The output thread counts what it handed over; the clock is smoother and never ahead of the sound by more
-		// than the buffer.
-		Some(playing.started.elapsed().as_secs_f32().min(self.seconds()))
+		Some((playing.from + played as f32 / 1000.0).min(self.seconds()))
 	}
 
-	pub fn play(&self, from: f32) -> Result<(), String> {
+	pub fn error(&self) -> Option<String> {
+		self.playing.lock().unwrap().as_ref()?.error.get().cloned()
+	}
+
+	pub fn play(&self, from: f32) {
 		self.stop();
 		let channels = self.channels.max(1) as usize;
 		let first = ((from.max(0.0) * self.rate as f32) as usize * channels).min(self.samples.len());
@@ -73,22 +75,21 @@ impl Clip {
 		let played = Arc::new(AtomicU64::new(0));
 		let (samples, rate, chans) = (Arc::clone(&self.samples), self.rate, self.channels);
 		let (thread_stop, thread_played) = (Arc::clone(&stop), Arc::clone(&played));
-		let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+		let error = Arc::new(OnceLock::new());
+		let output_error = Arc::clone(&error);
 		std::thread::spawn(move || {
-			let result = output::play(&samples[first..], rate, chans, &thread_stop, &thread_played, &ready_tx);
-			thread_played.store(u64::MAX, Relaxed);
+			let result = output::play(&samples[first..], rate, chans, &thread_stop, &thread_played);
 			if let Err(err) = result {
-				let _ = ready_tx.send(Err(err));
+				let _ = output_error.set(err);
 			}
+			thread_played.store(u64::MAX, std::sync::atomic::Ordering::Release);
 		});
-		// Wait until the device opened, so an error shows instead of a silent progress bar.
-		match ready_rx.recv_timeout(Duration::from_secs(3)) {
-			Ok(Ok(())) | Err(_) => {}
-			Ok(Err(err)) => return Err(err),
-		}
-		let started = Instant::now() - Duration::from_secs_f32(from.max(0.0));
-		*self.playing.lock().unwrap() = Some(Playing { stop, played, started });
-		Ok(())
+		*self.playing.lock().unwrap() = Some(Playing {
+			stop,
+			played,
+			from,
+			error,
+		});
 	}
 
 	pub fn stop(&self) {
@@ -109,9 +110,9 @@ pub fn is_sound(name: &str) -> bool {
 	lower.ends_with(".ogg") || lower.ends_with(".wav")
 }
 
-pub fn decode(data: &[u8]) -> Result<Clip, String> {
+pub fn decode(data: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Clip, String> {
 	let (samples, rate, channels, truncated) = if data.starts_with(b"OggS") {
-		ogg(data)?
+		ogg(data, cancelled)?
 	} else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE" {
 		wav(data)?
 	} else {
@@ -131,7 +132,7 @@ pub fn decode(data: &[u8]) -> Result<Clip, String> {
 	})
 }
 
-fn ogg(data: &[u8]) -> Result<(Vec<i16>, u32, u16, bool), String> {
+fn ogg(data: &[u8], cancelled: &dyn Fn() -> bool) -> Result<(Vec<i16>, u32, u16, bool), String> {
 	let mut reader =
 		lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(data)).map_err(|e| format!("Ogg Vorbis: {e}"))?;
 	let rate = reader.ident_hdr.audio_sample_rate;
@@ -140,6 +141,9 @@ fn ogg(data: &[u8]) -> Result<(Vec<i16>, u32, u16, bool), String> {
 	let mut samples = Vec::new();
 	let mut truncated = false;
 	while let Some(packet) = reader.read_dec_packet_itl().map_err(|e| format!("Ogg Vorbis: {e}"))? {
+		if cancelled() {
+			return Err("Cancelled".into());
+		}
 		samples.extend_from_slice(&packet);
 		if samples.len() >= limit {
 			samples.truncate(limit);
@@ -211,7 +215,6 @@ fn envelope(samples: &[i16], channels: usize) -> Vec<(f32, f32)> {
 mod output {
 	use std::ffi::{c_char, c_int, c_void};
 	use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-	use std::sync::mpsc::Sender;
 
 	#[repr(C)]
 	struct SampleSpec {
@@ -253,7 +256,6 @@ mod output {
 		channels: u16,
 		stop: &AtomicBool,
 		played: &AtomicU64,
-		ready: &Sender<Result<(), String>>,
 	) -> Result<(), String> {
 		// SAFETY: a system library with a stable C interface; the signatures are those of pulse/simple.h.
 		unsafe {
@@ -293,7 +295,6 @@ mod output {
 			if stream.is_null() {
 				return Err(format!("no sound output: PulseAudio error {error}"));
 			}
-			let _ = ready.send(Ok(()));
 			// A twentieth of a second at a time, so Stop is heard at once.
 			let chunk = (rate as usize / 20).max(1) * channels.max(1) as usize;
 			let mut done = 0usize;
@@ -329,7 +330,6 @@ mod output {
 #[cfg(windows)]
 mod output {
 	use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-	use std::sync::mpsc::Sender;
 	use std::time::Duration;
 	use windows_sys::Win32::Media::Audio::{
 		CALLBACK_NULL, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE, waveOutClose,
@@ -348,7 +348,6 @@ mod output {
 		channels: u16,
 		stop: &AtomicBool,
 		played: &AtomicU64,
-		ready: &Sender<Result<(), String>>,
 	) -> Result<(), String> {
 		let align = channels * 2;
 		let format = WAVEFORMATEX {
@@ -366,7 +365,10 @@ mod output {
 			if waveOutOpen(&mut device, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) != 0 {
 				return Err("no sound output device".into());
 			}
-			let _ = ready.send(Ok(()));
+			if stop.load(Relaxed) {
+				waveOutClose(device);
+				return Ok(());
+			}
 			let mut header = WAVEHDR {
 				lpData: samples.as_ptr() as *mut u8,
 				dwBufferLength: (samples.len() * 2) as u32,
@@ -410,7 +412,6 @@ mod output {
 		_: u16,
 		_: &std::sync::atomic::AtomicBool,
 		_: &std::sync::atomic::AtomicU64,
-		_: &std::sync::mpsc::Sender<Result<(), String>>,
 	) -> Result<(), String> {
 		Err("no sound output on this system".into())
 	}
@@ -434,7 +435,7 @@ mod tests {
 		data.extend_from_slice(&4u32.to_le_bytes());
 		data.extend_from_slice(&1000i16.to_le_bytes());
 		data.extend_from_slice(&(-2000i16).to_le_bytes());
-		let clip = decode(&data).unwrap();
+		let clip = decode(&data, &|| false).unwrap();
 		assert_eq!((clip.rate, clip.channels), (8000, 1));
 		assert_eq!(clip.samples.as_slice(), &[1000, -2000]);
 	}

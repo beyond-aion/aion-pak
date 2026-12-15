@@ -6,6 +6,36 @@ use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Command;
 
+pub struct Launcher {
+	queue: crate::worker::Queue,
+	ctx: egui::Context,
+	send: std::sync::mpsc::Sender<String>,
+	pub errors: std::sync::mpsc::Receiver<String>,
+}
+
+impl Launcher {
+	pub fn new(ctx: egui::Context) -> Self {
+		let (send, errors) = std::sync::mpsc::channel();
+		Self {
+			queue: Default::default(),
+			ctx,
+			send,
+			errors,
+		}
+	}
+
+	pub fn submit(&self, work: impl FnOnce() -> Result<PathBuf, String> + Send + 'static) {
+		let ctx = self.ctx.clone();
+		let send = self.send.clone();
+		self.queue.submit(move || {
+			if let Err(error) = work() {
+				let _ = send.send(error);
+				ctx.request_repaint();
+			}
+		});
+	}
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
 	/// The bytes exactly as the archive stores them.

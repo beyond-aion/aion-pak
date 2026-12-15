@@ -2,7 +2,9 @@
 
 use aionpak_commons::pak::{Codec, Entry, PakReader};
 use aionpak_commons::xml::{self, Encoding};
+use crate::app::DetailTab;
 use crate::audio::{self, Clip};
+use crate::browse::{self, Archive};
 use crate::model::{self, Model};
 use egui::{Color32, ColorImage, FontFamily, FontId, Rect, RichText, Sense, TextureHandle, TextureOptions, Vec2};
 use std::sync::Arc;
@@ -16,6 +18,106 @@ const PREVIEW_TEXTURE: TextureOptions = TextureOptions {
 	minification: egui::TextureFilter::Linear,
 	..TextureOptions::LINEAR
 };
+
+#[derive(Default)]
+pub struct Pane {
+	index: Option<usize>,
+	ready: Option<(DetailTab, Preview)>,
+	loading: Option<Loading>,
+	queue: crate::worker::Queue,
+}
+
+/// Dropping the receiver invalidates this result. The weak token also skips queued work and stops Ogg between packets.
+struct Loading {
+	tab: DetailTab,
+	_alive: Arc<()>,
+	results: std::sync::mpsc::Receiver<(Preview, bool)>,
+}
+
+impl Pane {
+	pub fn clear(&mut self) {
+		self.index = None;
+		self.ready = None;
+		self.loading = None;
+	}
+
+	#[cfg(test)]
+	pub fn pending(&self) -> bool {
+		self.loading.is_some()
+	}
+
+	pub fn update(&mut self, ctx: &egui::Context, archive: &Archive, index: usize, tab: DetailTab) -> Option<&Preview> {
+		if self.index != Some(index) {
+			self.clear();
+			self.index = Some(index);
+			crate::last_browse(&archive.path, Some(&archive.rows[index].name));
+		}
+		if let Some(job) = &self.loading {
+			let mut finished = false;
+			while let Ok((preview, done)) = job.results.try_recv() {
+				// Text, WAV and mesh details already needed the complete decoder.
+				let built = if job.tab == DetailTab::Metadata && !matches!(preview.kind, Kind::Hex { .. }) {
+					DetailTab::Preview
+				} else {
+					job.tab
+				};
+				self.ready = Some((built, preview));
+				finished = done;
+			}
+			if finished {
+				self.loading = None;
+			}
+		}
+
+		// A full preview also supplies the other tabs. Keep it alive while switching tabs (including sound).
+		let covers = |built: DetailTab| built == tab || built == DetailTab::Preview || tab == DetailTab::Hex;
+		if self.ready.as_ref().is_some_and(|(built, _)| covers(*built)) {
+			if self
+				.loading
+				.as_ref()
+				.is_some_and(|job| job.tab != tab && job.tab != DetailTab::Preview)
+			{
+				self.loading = None;
+			}
+			return self.ready.as_ref().map(|(_, p)| p);
+		}
+		if self.loading.as_ref().is_none_or(|job| job.tab != tab) {
+			let (send, results) = std::sync::mpsc::channel();
+			let alive = Arc::new(());
+			let token = Arc::downgrade(&alive);
+			self.loading = Some(Loading {
+				tab,
+				_alive: alive,
+				results,
+			});
+			let reader = Arc::clone(&archive.reader);
+			let name = archive.rows[index].name.clone();
+			let ctx = ctx.clone();
+			self.queue.submit(move || {
+				let cancelled = || token.strong_count() == 0;
+				if cancelled() {
+					return;
+				}
+				let entry = &reader.entries()[index];
+				if tab == DetailTab::Preview
+					&& let Some(first) = text_prefix(&reader, entry, &name)
+				{
+					if send.send((first, false)).is_err() {
+						return;
+					}
+					ctx.request_repaint();
+				}
+				if cancelled() {
+					return;
+				}
+				let preview = load(&ctx, &reader, entry, &name, tab, &cancelled);
+				let _ = send.send((preview, true));
+				ctx.request_repaint();
+			});
+		}
+		None
+	}
+}
 
 pub struct Preview {
 	pub kind: Kind,
@@ -59,29 +161,101 @@ enum Detected {
 	Binary,
 }
 
-pub fn load(ctx: &egui::Context, reader: &PakReader, entry: &Entry, name: &str) -> Preview {
+/// Show the beginning while the worker verifies the CRC and counts lines. Compiled and encrypted
+/// documents need the complete input. Keep the final preview authoritative for malformed text too.
+fn text_prefix(reader: &PakReader, entry: &Entry, name: &str) -> Option<Preview> {
+	if entry.size < 1024 * 1024 || !xml::is_xml_name(name) {
+		return None;
+	}
+	let mut bytes = browse::prefix(reader, entry, TEXT_LIMIT * 2 + 512).ok()?;
+	if matches!(xml::detect(&bytes), xml::Form::Compiled | xml::Form::Encrypted) {
+		return None;
+	}
+	let hex = bytes[..HEX_LIMIT].to_vec();
+	let decoded = xml::decode(&bytes, name, Encoding::Utf8)
+		.or_else(|_| {
+			// The prefix may end in the middle of a surrogate pair.
+			bytes.truncate(bytes.len() - 2);
+			xml::decode(&bytes, name, Encoding::Utf8)
+		})
+		.ok()?;
+	let text = String::from_utf8_lossy(decoded.text.get(..TEXT_LIMIT)?).into_owned();
+	Some(Preview {
+		kind: Kind::Text {
+			text,
+			truncated: true,
+			note: "Checking file…".into(),
+		},
+		hex,
+		facts: Vec::new(),
+	})
+}
+
+fn load(
+	ctx: &egui::Context,
+	reader: &PakReader,
+	entry: &Entry,
+	name: &str,
+	tab: DetailTab,
+	cancelled: &dyn Fn() -> bool,
+) -> Preview {
+	if tab == DetailTab::Hex {
+		return match browse::prefix(reader, entry, HEX_LIMIT) {
+			Ok(hex) => Preview {
+				kind: Kind::Hex { note: String::new() },
+				hex,
+				facts: Vec::new(),
+			},
+			Err(error) => Preview::message(error),
+		};
+	}
 	// A model also needs vertices, faces, a rotated copy and the draw buffers while being previewed.
 	if model::is_model(name) && entry.size.max(entry.compressed_size) > 128 * 1024 * 1024 {
-		return Preview {
-			kind: Kind::Message("Model too large to preview (128 MiB limit). Extract it to view it separately.".into()),
-			hex: Vec::new(),
-			facts: Vec::new(),
-		};
+		return Preview::message(
+			"Model too large to preview (128 MiB limit). Extract it to view it separately.".into(),
+		);
 	}
 	let data = match reader.read(entry, &mut Codec::new(0)) {
 		Ok(data) => data,
-		Err(err) => {
-			return Preview {
-				kind: Kind::Message(err.to_string()),
-				hex: Vec::new(),
-				facts: Vec::new(),
-			};
-		}
+		Err(err) => return Preview::message(err.to_string()),
 	};
+	if cancelled() {
+		return Preview::message("Cancelled".into());
+	}
 	let hex = data[..data.len().min(HEX_LIMIT)].to_vec();
 	let detected = detected(name, &data);
 	let mut facts = facts(name, &data, detected);
 
+	if tab == DetailTab::Metadata {
+		let metadata = match detected {
+			Detected::Image | Detected::Font | Detected::Binary => true,
+			Detected::Sound if data.starts_with(b"OggS") => {
+				// Duration and format are in the stream headers; the waveform needs decoded samples.
+				if let Ok(stream) = lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(&data))
+					&& let Some(seconds) = ogg_seconds(&data, stream.ident_hdr.audio_sample_rate)
+				{
+					sound_facts(
+						&mut facts,
+						stream.ident_hdr.audio_sample_rate,
+						stream.ident_hdr.audio_channels.into(),
+						seconds,
+						false,
+					);
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		};
+		if metadata {
+			return Preview {
+				kind: Kind::Hex { note: String::new() },
+				hex,
+				facts,
+			};
+		}
+	}
 	let kind = match detected {
 		Detected::Image => {
 			let (pixels, note) = if let Some((pixels, width, height)) = decode_dds(&data) {
@@ -129,17 +303,16 @@ pub fn load(ctx: &egui::Context, reader: &PakReader, entry: &Entry, name: &str) 
 				note: format!("{} bytes", data.len()),
 			}
 		}
-		Detected::Sound => match audio::decode(&data) {
+		Detected::Sound => match audio::decode(&data, cancelled) {
 			Ok(clip) => {
-				let channels = match clip.channels {
-					1 => "mono".to_owned(),
-					2 => "stereo".to_owned(),
-					n => format!("{n} channels"),
-				};
-				facts.push(("SOUND", format!("{} Hz · {channels}", clip.rate)));
 				let seconds = ogg_seconds(&data, clip.rate).unwrap_or_else(|| clip.seconds());
-				let more = if clip.truncated && !data.starts_with(b"OggS") { "+" } else { "" };
-				facts.push(("LENGTH", format!("{}{more}", duration(seconds))));
+				sound_facts(
+					&mut facts,
+					clip.rate,
+					clip.channels,
+					seconds,
+					clip.truncated && !data.starts_with(b"OggS"),
+				);
 				Kind::Sound(Arc::new(clip))
 			}
 			Err(err) => Kind::Message(format!("cannot play this sound: {err}")),
@@ -174,6 +347,29 @@ pub fn load(ctx: &egui::Context, reader: &PakReader, entry: &Entry, name: &str) 
 		},
 	};
 	Preview { kind, hex, facts }
+}
+
+impl Preview {
+	fn message(message: String) -> Self {
+		Self {
+			kind: Kind::Message(message),
+			hex: Vec::new(),
+			facts: Vec::new(),
+		}
+	}
+}
+
+fn sound_facts(facts: &mut Vec<(&'static str, String)>, rate: u32, channels: u16, seconds: f32, more: bool) {
+	let channels = match channels {
+		1 => "mono".to_owned(),
+		2 => "stereo".to_owned(),
+		n => format!("{n} channels"),
+	};
+	facts.push(("SOUND", format!("{rate} Hz · {channels}")));
+	facts.push((
+		"LENGTH",
+		format!("{}{}", duration(seconds), if more { "+" } else { "" }),
+	));
 }
 
 /// The type, its MIME name, and what the header of a texture or the start of a text tells.
@@ -589,7 +785,6 @@ fn volume(ui: &mut egui::Ui, pal: &crate::theme::Palette) {
 fn sound(ui: &mut egui::Ui, clip: &Clip, pal: &crate::theme::Palette) {
 	let position = clip.position();
 	let playing = position.is_some();
-	let error_id = ui.scope_id().with("sound-error");
 	ui.horizontal(|ui| {
 		// The triangle and the square are painted: as characters they come from whatever font the system has,
 		// a colour emoji sitting above the text on Windows and a plain white one on Linux.
@@ -608,8 +803,12 @@ fn sound(ui: &mut egui::Ui, clip: &Clip, pal: &crate::theme::Palette) {
 			}
 		}
 		if button.response.clicked() {
-			let result = if playing { Ok(clip.stop()) } else { clip.play(0.0) };
-			ui.data_mut(|d| d.insert_temp(error_id, result.err()));
+			if playing {
+				clip.stop()
+			} else {
+				clip.play(0.0)
+			}
+			ui.ctx().request_repaint();
 		}
 		let total = clip.seconds();
 		let at = position.unwrap_or(0.0);
@@ -637,8 +836,8 @@ fn sound(ui: &mut egui::Ui, clip: &Clip, pal: &crate::theme::Palette) {
 		&& let Some(pointer) = response.interact_pointer_pos()
 	{
 		let from = (pointer.x - rect.left()) / rect.width() * clip.seconds();
-		let result = clip.play(from);
-		ui.data_mut(|d| d.insert_temp(error_id, result.err()));
+		clip.play(from);
+		ui.ctx().request_repaint();
 	}
 	let response = response.on_hover_text("Click to play from here");
 	if response.hovered() {
@@ -650,7 +849,7 @@ fn sound(ui: &mut egui::Ui, clip: &Clip, pal: &crate::theme::Palette) {
 		ui.label(crate::theme::mono(format!("{} Hz · {channels}{cut}", clip.rate)).color(pal.muted()));
 		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| volume(ui, pal));
 	});
-	if let Some(Some(err)) = ui.data(|d| d.get_temp::<Option<String>>(error_id)) {
+	if let Some(err) = clip.error() {
 		ui.label(RichText::new(err).size(12.0).color(pal.error));
 	}
 	// Only while it plays, and ten times a second is enough for the bar and the clock: an idle preview draws nothing.
@@ -661,6 +860,12 @@ fn sound(ui: &mut egui::Ui, clip: &Clip, pal: &crate::theme::Palette) {
 
 /// The Hex tab: the first bytes of any entry, whatever the file is.
 pub fn show_hex(ui: &mut egui::Ui, preview: &Preview) {
+	if preview.hex.is_empty()
+		&& let Kind::Message(error) = &preview.kind
+	{
+		ui.label(error);
+		return;
+	}
 	let pal = crate::theme::pal(ui.ctx());
 	code_block(ui, &hex_dump(&preview.hex), 280.0, None);
 	ui.label(crate::theme::mono(format!("first {} bytes of the entry", preview.hex.len())).color(pal.muted()));

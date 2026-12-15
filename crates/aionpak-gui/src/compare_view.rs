@@ -9,7 +9,7 @@ use egui::{Align, Color32, CornerRadius, Label, Layout, Margin, Rect, RichText, 
 use std::sync::{Arc, Mutex};
 
 /// Where the job leaves its report; the view takes it from there when the job ends.
-pub type Slot = Arc<Mutex<Option<Report>>>;
+pub type Slot = Arc<Mutex<Option<(Report, Stats)>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Show {
@@ -30,7 +30,58 @@ impl Show {
 	}
 }
 
+#[derive(Default, Clone, Copy)]
+struct Counts {
+	changed: usize,
+	first: usize,
+	second: usize,
+}
+
+#[derive(Default)]
+pub struct Stats {
+	differ: usize,
+	same: usize,
+	first: usize,
+	second: usize,
+	broken: usize,
+	entries: Counts,
+	per_pak: Vec<Counts>,
+	different: Vec<usize>,
+}
+
+impl Stats {
+	pub fn new(report: &Report) -> Self {
+		let mut stats = Self::default();
+		for (i, pak) in report.paks.iter().enumerate() {
+			match pak.status {
+				PakStatus::Same => stats.same += 1,
+				PakStatus::Differs => stats.differ += 1,
+				PakStatus::OnlyFirst => stats.first += 1,
+				PakStatus::OnlySecond => stats.second += 1,
+				PakStatus::Unreadable(_) => stats.broken += 1,
+			}
+			if pak.status != PakStatus::Same {
+				stats.different.push(i);
+			}
+			let mut counts = Counts::default();
+			for entry in &pak.entries {
+				match entry.change {
+					Change::Changed => counts.changed += 1,
+					Change::OnlyFirst => counts.first += 1,
+					Change::OnlySecond => counts.second += 1,
+				}
+			}
+			stats.entries.changed += counts.changed;
+			stats.entries.first += counts.first;
+			stats.entries.second += counts.second;
+			stats.per_pak.push(counts);
+		}
+		stats
+	}
+}
+
 pub struct CompareView {
+	stats: Stats,
 	pub slot: Slot,
 	report: Option<Report>,
 	/// Index into `report.paks`.
@@ -47,6 +98,7 @@ impl Default for CompareView {
 	fn default() -> Self {
 		CompareView {
 			slot: Arc::new(Mutex::new(None)),
+			stats: Stats::default(),
 			report: None,
 			picked: None,
 			show: Show::All,
@@ -84,7 +136,7 @@ fn change_mark(change: Change) -> &'static str {
 }
 
 /// What happened to an archive, in a few words.
-fn pak_summary(pak: &PakDiff) -> String {
+fn pak_summary(pak: &PakDiff, counts: Counts) -> String {
 	match &pak.status {
 		PakStatus::Same => format!("same, {} entries", pak.second_entries),
 		PakStatus::OnlyFirst => format!("only in the first, {} entries", pak.first_entries),
@@ -92,11 +144,7 @@ fn pak_summary(pak: &PakDiff) -> String {
 		PakStatus::Unreadable(why) => why.clone(),
 		PakStatus::Differs => {
 			let mut parts = Vec::new();
-			let (changed, first, second) = (
-				pak.count(Change::Changed),
-				pak.count(Change::OnlyFirst),
-				pak.count(Change::OnlySecond),
-			);
+			let Counts { changed, first, second } = counts;
 			if second > 0 {
 				parts.push(format!("+{second}"));
 			}
@@ -126,8 +174,14 @@ fn side_text(side: Option<Side>) -> String {
 
 impl CompareView {
 	/// Takes the report the finished job left. Keeps the archive picked before if it is still there.
+	#[cfg(test)]
+	pub fn file_counts(&self) -> (usize, usize, usize) {
+		let counts = self.stats.entries;
+		(counts.changed, counts.first, counts.second)
+	}
+
 	pub fn take_result(&mut self) {
-		let Some(report) = self.slot.lock().unwrap().take() else {
+		let Some((report, stats)) = self.slot.lock().unwrap().take() else {
 			return;
 		};
 		let previous = self
@@ -141,11 +195,13 @@ impl CompareView {
 					.position(|p| p.path == path && p.status != PakStatus::Same)
 			})
 			.or_else(|| report.paks.iter().position(|p| p.status != PakStatus::Same));
+		self.stats = stats;
 		self.report = Some(report);
 		self.rows_for = None;
 	}
 
 	pub fn clear(&mut self) {
+		self.stats = Stats::default();
 		self.report = None;
 		self.picked = None;
 		self.rows_for = None;
@@ -164,9 +220,9 @@ impl CompareView {
 			);
 			return;
 		}
-		summary(ui, pal, report);
+		summary(ui, pal, &self.stats);
 		ui.add_space(8.0);
-		if report.is_same() {
+		if self.stats.different.is_empty() {
 			ui.label(
 				RichText::new("Both sides hold the same files.")
 					.size(13.0)
@@ -212,10 +268,12 @@ impl CompareView {
 		let Some(report) = &self.report else {
 			return;
 		};
-		let same = report.paks.iter().filter(|p| p.status == PakStatus::Same).count();
-		let shown: Vec<usize> = (0..report.paks.len())
-			.filter(|&i| self.show_same || report.paks[i].status != PakStatus::Same)
-			.collect();
+		let same = self.stats.same;
+		let shown = if self.show_same {
+			report.paks.len()
+		} else {
+			self.stats.different.len()
+		};
 		let mut picked = self.picked;
 		let mut show_same = self.show_same;
 		panel(ui, pal, rect, 6.0, |ui| {
@@ -231,12 +289,11 @@ impl CompareView {
 			});
 			ui.add_space(4.0);
 			let row_height = 40.0;
-			egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(
-				ui,
-				row_height,
-				shown.len(),
-				|ui, range| {
-					for &i in &shown[range] {
+			egui::ScrollArea::vertical()
+				.auto_shrink([false, false])
+				.show_rows(ui, row_height, shown, |ui, range| {
+					for row in range {
+						let i = if self.show_same { row } else { self.stats.different[row] };
 						let pak = &report.paks[i];
 						let (row, response) =
 							ui.allocate_exact_size(Vec2::new(ui.available_width(), row_height), Sense::click());
@@ -266,7 +323,7 @@ impl CompareView {
 						painter.text(
 							egui::pos2(text_left, row.top() + 23.0),
 							egui::Align2::LEFT_TOP,
-							pak_summary(pak),
+							pak_summary(pak, self.stats.per_pak[i]),
 							egui::FontId::monospace(11.5),
 							if pak.status == PakStatus::Same {
 								pal.muted()
@@ -291,6 +348,7 @@ impl CompareView {
 
 	fn entry_table(&mut self, ui: &mut egui::Ui, pal: &Palette, rect: Rect) {
 		let CompareView {
+			stats,
 			report,
 			picked,
 			show,
@@ -352,11 +410,12 @@ impl CompareView {
 			}
 			ui.add_space(4.0);
 			ui.horizontal_wrapped(|ui| {
+				let counts = stats.per_pak[picked.unwrap()];
 				let options = [
 					(Show::All, format!("All {}", pak.entries.len())),
-					(Show::Changed, format!("Changed {}", pak.count(Change::Changed))),
-					(Show::OnlySecond, format!("Added {}", pak.count(Change::OnlySecond))),
-					(Show::OnlyFirst, format!("Removed {}", pak.count(Change::OnlyFirst))),
+					(Show::Changed, format!("Changed {}", counts.changed)),
+					(Show::OnlySecond, format!("Added {}", counts.second)),
+					(Show::OnlyFirst, format!("Removed {}", counts.first)),
 				];
 				let options: Vec<(Show, &str)> = options.iter().map(|(s, t)| (*s, t.as_str())).collect();
 				theme::segmented(ui, show, &options);
@@ -402,14 +461,16 @@ fn panel(ui: &mut egui::Ui, pal: &Palette, rect: Rect, margin: f32, add: impl Fn
 		.rect_stroke(rect, radius, Stroke::new(1.0, pal.border), StrokeKind::Inside);
 }
 
-fn summary(ui: &mut egui::Ui, pal: &Palette, report: &Report) {
-	let count = |f: &dyn Fn(&PakDiff) -> bool| report.paks.iter().filter(|p| f(p)).count();
-	let differ = count(&|p| p.status == PakStatus::Differs);
-	let same = count(&|p| p.status == PakStatus::Same);
-	let first = count(&|p| p.status == PakStatus::OnlyFirst);
-	let second = count(&|p| p.status == PakStatus::OnlySecond);
-	let broken = count(&|p| matches!(p.status, PakStatus::Unreadable(_)));
-	let entries = |change| report.paks.iter().map(|p| p.count(change)).sum::<usize>();
+fn summary(ui: &mut egui::Ui, pal: &Palette, stats: &Stats) {
+	let Stats {
+		differ,
+		same,
+		first,
+		second,
+		broken,
+		entries,
+		..
+	} = *stats;
 	ui.horizontal_wrapped(|ui| {
 		ui.spacing_mut().item_spacing.x = 6.0;
 		let chip = |ui: &mut egui::Ui, text: String, color: Color32| {
@@ -437,9 +498,7 @@ fn summary(ui: &mut egui::Ui, pal: &Palette, report: &Report) {
 		ui.add_space(10.0);
 		let files = format!(
 			"files: +{} added  −{} removed  ~{} changed",
-			entries(Change::OnlySecond),
-			entries(Change::OnlyFirst),
-			entries(Change::Changed)
+			entries.second, entries.first, entries.changed
 		);
 		ui.label(theme::mono(files).color(pal.text_dim));
 	});

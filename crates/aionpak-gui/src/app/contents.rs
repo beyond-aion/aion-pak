@@ -7,11 +7,11 @@ use crate::icons;
 use crate::open;
 use crate::theme::{self, Palette};
 use crate::units::human_bytes;
-use aionpak_commons::pak::{METHOD_DEFLATE, PakReader};
+use aionpak_commons::pak::PakReader;
 use aionpak_commons::xml;
 use egui::{Align, Label, Layout, RichText, Sense, Ui, Vec2};
 use std::cell::OnceCell;
-use std::io::Read;
+use std::sync::{Arc, OnceLock};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -20,10 +20,11 @@ pub(super) enum Action {
 	Open(usize, open::Mode),
 }
 
+#[derive(Clone)]
 struct File {
 	/// Original directory index, independent of sorting and filtering.
 	index: usize,
-	needs_decode: OnceCell<bool>,
+	needs_decode: OnceCell<Arc<OnceLock<bool>>>,
 	name: String,
 	key: String,
 	size: u32,
@@ -135,13 +136,17 @@ impl Contents {
 		false
 	}
 
-	pub(super) fn launch(&self, index: usize, mode: open::Mode) -> Result<PathBuf, String> {
+	pub(super) fn launch(&self, launcher: &open::Launcher, index: usize, mode: open::Mode) -> Result<(), String> {
 		let Some((path, Ok(dir))) = &self.ready else {
 			return Err("The archive is no longer selected.".into());
 		};
-		let file = &dir.files[index];
-		let reader = file.reader(path)?;
-		open::launch(&reader, &reader.entries()[file.index], &file.name, mode)
+		let file = dir.files[index].clone();
+		let path = path.clone();
+		launcher.submit(move || {
+			let reader = file.reader(&path)?;
+			open::launch(&reader, &reader.entries()[file.index], &file.name, mode)
+		});
+		Ok(())
 	}
 
 	pub(super) fn show(&mut self, ui: &mut Ui, pal: &Palette, folder: &FolderView, close: &mut bool) -> Option<Action> {
@@ -260,7 +265,11 @@ impl Contents {
 					picked = Some(Action::Show(selected.clone(), file.name.clone()));
 				}
 				response.container_context_menu(|ui| {
-					if let Some(mode) = entry_menu(ui, &file.name, file.needs_decode(path)) {
+					let Some(decode) = file.menu_form(ui.ctx(), path) else {
+						ui.label("Checking format…");
+						return;
+					};
+					if let Some(mode) = entry_menu(ui, &file.name, decode) {
 						picked = Some(Action::Open(index, mode));
 					}
 				});
@@ -300,28 +309,26 @@ impl File {
 		Ok(reader)
 	}
 
-	fn needs_decode(&self, path: &Path) -> bool {
-		*self.needs_decode.get_or_init(|| {
-			if !xml::is_xml_name(&self.name) {
-				return false;
-			}
-			let Ok(reader) = self.reader(path) else { return false };
-			let entry = &reader.entries()[self.index];
-			let Ok((head, tail)) = reader.split(entry) else {
-				return false;
-			};
-			// Both encoded forms have a one-byte signature. Even a large XML needs only a prefix for the menu.
-			let mut first = [0];
-			if entry.method == METHOD_DEFLATE {
-				let mut decoder = flate2::bufread::DeflateDecoder::new(head.as_slice().chain(tail));
-				if decoder.read_exact(&mut first).is_err() {
-					return false;
-				}
-			} else if let Some(&byte) = head.as_slice().first() {
-				first[0] = byte;
-			}
-			browse::Stored::from_form(xml::detect(&first), &first).needs_decode()
-		})
+	fn menu_form(&self, ctx: &egui::Context, path: &Path) -> Option<bool> {
+		if !xml::is_xml_name(&self.name) {
+			return Some(false);
+		}
+		let result = self.needs_decode.get_or_init(|| {
+			let result = Arc::new(OnceLock::new());
+			let target = Arc::clone(&result);
+			let file = self.clone();
+			let path = path.to_owned();
+			let ctx = ctx.clone();
+			rayon::spawn(move || {
+				let encoded = file.reader(&path)
+					.and_then(|reader| browse::prefix(&reader, &reader.entries()[file.index], 1))
+					.is_ok_and(|head| browse::Stored::from_form(xml::detect(&head), &head).needs_decode());
+				let _ = target.set(encoded);
+				ctx.request_repaint();
+			});
+			result
+		});
+		result.get().copied()
 	}
 
 	fn row(&self, ui: &mut Ui, pal: &Palette, height: f32, paths: bool, path: &Path) -> egui::Response {
@@ -411,7 +418,7 @@ mod tests {
 
 	#[test]
 	fn menu_detects_encoded_entries_after_sorting_and_filtering() {
-		use aionpak_commons::pak::Codec;
+		use aionpak_commons::pak::{Codec, METHOD_DEFLATE};
 
 		let path = std::env::temp_dir().join(format!("aionpak-menu-{}.pak", std::process::id()));
 		let mut writer = PakWriter::new(Vec::new(), Flavor::Aion);
@@ -442,10 +449,15 @@ mod tests {
 		dir.filter("*.xml");
 		assert!(dir.files.iter().all(|file| file.needs_decode.get().is_none()));
 		assert_eq!(dir.shown, [0, 3]);
-		assert!(!dir.files[0].needs_decode(&path));
-		assert!(dir.files[1].needs_decode(&path));
-		assert!(!dir.files[2].needs_decode(&path));
-		assert!(dir.files[3].needs_decode(&path));
+		let ctx = egui::Context::default();
+		for (file, expected) in dir.files.iter().zip([false, true, false, true]) {
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+			while file.menu_form(&ctx, &path).is_none() {
+				assert!(std::time::Instant::now() < deadline);
+				std::thread::yield_now();
+			}
+			assert_eq!(file.menu_form(&ctx, &path), Some(expected));
+		}
 		assert_eq!(dir.files[3].index, 0);
 		fs::remove_file(path).unwrap();
 	}
