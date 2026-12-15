@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 const TEXT_LIMIT: usize = 96 * 1024;
 const HEX_LIMIT: usize = 512;
+const SAMPLE_FONT: &str = "preview-font";
 const IMAGE_SIDE: usize = 1024;
 /// Enlarged icons keep their pixels crisp; reduced pictures are smoothed.
 const PREVIEW_TEXTURE: TextureOptions = TextureOptions {
@@ -24,18 +25,23 @@ pub struct Pane {
 	index: Option<usize>,
 	ready: Option<(DetailTab, Preview)>,
 	loading: Option<Loading>,
-	queue: crate::worker::Queue,
+	queue: crate::worker::Latest,
+	font_context: Option<egui::Context>,
 }
 
 /// Dropping the receiver invalidates this result. The weak token also skips queued work and stops Ogg between packets.
 struct Loading {
 	tab: DetailTab,
 	_alive: Arc<()>,
-	results: std::sync::mpsc::Receiver<(Preview, bool)>,
+	results: std::sync::mpsc::Receiver<Preview>,
 }
 
 impl Pane {
 	pub fn clear(&mut self) {
+		if let Some(ctx) = self.font_context.take() {
+			ctx.set_fonts(crate::theme::fonts());
+			ctx.request_repaint();
+		}
 		self.index = None;
 		self.ready = None;
 		self.loading = None;
@@ -54,15 +60,15 @@ impl Pane {
 		}
 		if let Some(job) = &self.loading {
 			let mut finished = false;
-			while let Ok((preview, done)) = job.results.try_recv() {
+			while let Ok(preview) = job.results.try_recv() {
 				// Text, WAV and mesh details already needed the complete decoder.
 				let built = if job.tab == DetailTab::Metadata && !matches!(preview.kind, Kind::Hex { .. }) {
 					DetailTab::Preview
 				} else {
 					job.tab
 				};
+				finished = !preview.checking;
 				self.ready = Some((built, preview));
-				finished = done;
 			}
 			if finished {
 				self.loading = None;
@@ -71,7 +77,13 @@ impl Pane {
 
 		// A full preview also supplies the other tabs. Keep it alive while switching tabs (including sound).
 		let covers = |built: DetailTab| built == tab || built == DetailTab::Preview || tab == DetailTab::Hex;
-		if self.ready.as_ref().is_some_and(|(built, _)| covers(*built)) {
+		// A partial result is only useful while its own verification is running.
+		if self.ready.as_ref().is_some_and(|(built, p)| p.checking && !covers(*built)) {
+			self.ready = None;
+		}
+		if let Some((built, preview)) = &self.ready
+			&& covers(*built)
+		{
 			if self
 				.loading
 				.as_ref()
@@ -79,7 +91,23 @@ impl Pane {
 			{
 				self.loading = None;
 			}
-			return self.ready.as_ref().map(|(_, p)| p);
+			// Only the selected preview may change egui's fonts. A single slot bounds the atlas and font data.
+			if tab == DetailTab::Preview
+				&& self.font_context.is_none()
+				&& let Kind::Font { face, .. } = &preview.kind
+			{
+				let mut fonts = crate::theme::fonts();
+				fonts.font_data.insert(SAMPLE_FONT.into(), Arc::clone(face));
+				fonts
+					.families
+					.insert(FontFamily::Name(SAMPLE_FONT.into()), vec![SAMPLE_FONT.into()]);
+				ctx.set_fonts(fonts);
+				self.font_context = Some(ctx.clone());
+				// Fonts take effect on the next pass if this frame already laid out text.
+				ctx.request_repaint();
+				return None;
+			}
+			return Some(preview);
 		}
 		if self.loading.as_ref().is_none_or(|job| job.tab != tab) {
 			let (send, results) = std::sync::mpsc::channel();
@@ -90,7 +118,7 @@ impl Pane {
 				_alive: alive,
 				results,
 			});
-			let reader = Arc::clone(&archive.reader);
+			let reader = Arc::downgrade(&archive.reader);
 			let name = archive.rows[index].name.clone();
 			let ctx = ctx.clone();
 			self.queue.submit(move || {
@@ -98,21 +126,33 @@ impl Pane {
 				if cancelled() {
 					return;
 				}
+				let Some(reader) = reader.upgrade() else { return };
 				let entry = &reader.entries()[index];
+				let publish = |preview| {
+					if send.send(preview).is_ok() {
+						ctx.request_repaint();
+					}
+				};
+				if tab == DetailTab::Hex {
+					let result = checked_hex(&reader, entry, cancelled, |bytes| {
+						publish(Preview::hex(bytes.to_vec(), true));
+					});
+					if !cancelled() {
+						publish(match result {
+							Ok(hex) => Preview::hex(hex, false),
+							Err(error) => Preview::message(error),
+						});
+					}
+					return;
+				}
 				if tab == DetailTab::Preview
 					&& let Some(first) = text_prefix(&reader, entry, &name)
 				{
-					if send.send((first, false)).is_err() {
-						return;
-					}
-					ctx.request_repaint();
+					publish(first);
 				}
-				if cancelled() {
-					return;
+				if !cancelled() {
+					publish(load(&ctx, &reader, entry, &name, tab, &cancelled));
 				}
-				let preview = load(&ctx, &reader, entry, &name, tab, &cancelled);
-				let _ = send.send((preview, true));
-				ctx.request_repaint();
 			});
 		}
 		None
@@ -120,6 +160,7 @@ impl Pane {
 }
 
 pub struct Preview {
+	checking: bool,
 	pub kind: Kind,
 	/// The first bytes of the entry, whatever the file is, for the Hex tab.
 	pub hex: Vec<u8>,
@@ -143,7 +184,7 @@ pub enum Kind {
 	},
 	/// A font file, set in its own family for a sample.
 	Font {
-		family: FontFamily,
+		face: Arc<egui::FontData>,
 		note: String,
 	},
 	Sound(Arc<Clip>),
@@ -159,6 +200,62 @@ enum Detected {
 	Sound,
 	Model,
 	Binary,
+}
+
+/// Publish the prefix immediately, then validate the same stream without allocating the whole entry.
+fn checked_hex(
+	reader: &PakReader,
+	entry: &Entry,
+	cancelled: impl Fn() -> bool,
+	first: impl FnOnce(&[u8]),
+) -> Result<Vec<u8>, String> {
+	use std::io::Read;
+
+	if entry.size as usize <= HEX_LIMIT {
+		return reader.read(entry, &mut Codec::new(0)).map_err(|e| e.to_string());
+	}
+	let (head, tail) = reader.split(entry).map_err(|e| e.to_string())?;
+	let mut raw = head.as_slice().chain(tail);
+	let mut decoder;
+	let stream: &mut dyn Read = if entry.method == aionpak_commons::pak::METHOD_DEFLATE {
+		decoder = flate2::bufread::DeflateDecoder::new(raw);
+		&mut decoder
+	} else {
+		&mut raw
+	};
+	let describe = |e| format!("{}: {e}", entry.name_lossy());
+	let mut stream = flate2::CrcReader::new(stream);
+	let mut hex = vec![0; HEX_LIMIT];
+	stream.read_exact(&mut hex).map_err(describe)?;
+	first(&hex);
+	let mut size = HEX_LIMIT as u64;
+	let mut buffer = [0; 64 * 1024];
+	while size <= u64::from(entry.size) {
+		if cancelled() {
+			return Err("Cancelled".into());
+		}
+		let n = stream.read(&mut buffer).map_err(describe)?;
+		if n == 0 {
+			break;
+		}
+		size += n as u64;
+	}
+	if size != u64::from(entry.size) {
+		return Err(format!(
+			"{}: read {size} bytes, expected {}",
+			entry.name_lossy(),
+			entry.size
+		));
+	}
+	let crc = stream.crc().sum();
+	if crc != entry.crc {
+		return Err(format!(
+			"{}: CRC {crc:08x}, expected {:08x}",
+			entry.name_lossy(),
+			entry.crc
+		));
+	}
+	Ok(hex)
 }
 
 /// Show the beginning while the worker verifies the CRC and counts lines. Compiled and encrypted
@@ -181,6 +278,7 @@ fn text_prefix(reader: &PakReader, entry: &Entry, name: &str) -> Option<Preview>
 		.ok()?;
 	let text = String::from_utf8_lossy(decoded.text.get(..TEXT_LIMIT)?).into_owned();
 	Some(Preview {
+		checking: true,
 		kind: Kind::Text {
 			text,
 			truncated: true,
@@ -199,16 +297,6 @@ fn load(
 	tab: DetailTab,
 	cancelled: &dyn Fn() -> bool,
 ) -> Preview {
-	if tab == DetailTab::Hex {
-		return match browse::prefix(reader, entry, HEX_LIMIT) {
-			Ok(hex) => Preview {
-				kind: Kind::Hex { note: String::new() },
-				hex,
-				facts: Vec::new(),
-			},
-			Err(error) => Preview::message(error),
-		};
-	}
 	// A model also needs vertices, faces, a rotated copy and the draw buffers while being previewed.
 	if model::is_model(name) && entry.size.max(entry.compressed_size) > 128 * 1024 * 1024 {
 		return Preview::message(
@@ -250,6 +338,7 @@ fn load(
 		};
 		if metadata {
 			return Preview {
+				checking: false,
 				kind: Kind::Hex { note: String::new() },
 				hex,
 				facts,
@@ -275,6 +364,7 @@ fn load(
 					}
 					Err(err) => {
 						return Preview {
+							checking: false,
 							kind: Kind::Message(format!("cannot decode the image: {err}")),
 							hex,
 							facts,
@@ -285,24 +375,10 @@ fn load(
 			let texture = ctx.load_texture(format!("preview:{name}"), pixels, PREVIEW_TEXTURE);
 			Kind::Image { texture, note }
 		}
-		Detected::Font => {
-			// One family per font, named after the entry and its CRC: egui keeps fonts once added, so viewing the
-			// same font again adds nothing.
-			let family_name = format!("preview-font:{}:{:08x}", name, entry.crc);
-			let family = FontFamily::Name(family_name.clone().into());
-			ctx.add_font(egui::epaint::text::FontInsert::new(
-				&family_name,
-				egui::FontData::from_owned(data.clone()),
-				vec![egui::epaint::text::InsertFontFamily {
-					family: family.clone(),
-					priority: egui::epaint::text::FontPriority::Highest,
-				}],
-			));
-			Kind::Font {
-				family,
-				note: format!("{} bytes", data.len()),
-			}
-		}
+		Detected::Font => Kind::Font {
+			note: format!("{} bytes", data.len()),
+			face: Arc::new(egui::FontData::from_owned(data)),
+		},
 		Detected::Sound => match audio::decode(&data, cancelled) {
 			Ok(clip) => {
 				let seconds = ogg_seconds(&data, clip.rate).unwrap_or_else(|| clip.seconds());
@@ -346,12 +422,27 @@ fn load(
 			note: format!("{} bytes", data.len()),
 		},
 	};
-	Preview { kind, hex, facts }
+	Preview {
+		checking: false,
+		kind,
+		hex,
+		facts,
+	}
 }
 
 impl Preview {
+	fn hex(hex: Vec<u8>, checking: bool) -> Self {
+		Self {
+			checking,
+			kind: Kind::Hex { note: String::new() },
+			hex,
+			facts: Vec::new(),
+		}
+	}
+
 	fn message(message: String) -> Self {
 		Self {
+			checking: false,
 			kind: Kind::Message(message),
 			hex: Vec::new(),
 			facts: Vec::new(),
@@ -697,7 +788,8 @@ pub fn show(ui: &mut egui::Ui, preview: &Preview, goto: Option<usize>) {
 			code_block(ui, &hex_dump(&preview.hex), 190.0, None);
 			ui.label(crate::theme::mono(format!("{note} — first {} bytes", preview.hex.len())).color(pal.muted()));
 		}
-		Kind::Font { family, note } => {
+		Kind::Font { note, .. } => {
+			let family = FontFamily::Name(SAMPLE_FONT.into());
 			egui::Frame::new()
 				.fill(pal.bg)
 				.stroke(egui::Stroke::new(1.0, pal.border))
@@ -868,7 +960,8 @@ pub fn show_hex(ui: &mut egui::Ui, preview: &Preview) {
 	}
 	let pal = crate::theme::pal(ui.ctx());
 	code_block(ui, &hex_dump(&preview.hex), 280.0, None);
-	ui.label(crate::theme::mono(format!("first {} bytes of the entry", preview.hex.len())).color(pal.muted()));
+	let status = if preview.checking { " · checking CRC…" } else { "" };
+	ui.label(crate::theme::mono(format!("first {} bytes of the entry{status}", preview.hex.len())).color(pal.muted()));
 }
 
 fn code_block(ui: &mut egui::Ui, text: &str, height: f32, goto: Option<usize>) {

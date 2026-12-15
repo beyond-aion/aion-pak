@@ -149,3 +149,132 @@ fn log_wraps_without_losing_selection_or_error_count() {
 	assert_eq!(shell.log_anchor, Some(3));
 	assert_eq!(shell.log_wrap.tops[0], 12.0);
 }
+
+#[test]
+fn reveal_replaces_a_previous_load_and_survives_an_ignored_drop() {
+	let ctx = egui::Context::default();
+	let mut shell = Shell::new(&ctx, Settings::default(), None);
+	let path = fixture("requests", &[("folder/two.txt", b"b")]);
+	let (send, receiver) = std::sync::mpsc::channel();
+	shell.loading = Some(Loading {
+		path: "previous.pak".into(),
+		reveal: None,
+		receiver,
+	});
+	shell.reveal(&ctx, path.clone(), "folder/two.txt".into());
+	assert!(send.send(Err("late error".into())).is_err());
+	shell.resolve(&ctx, folder::Request::Drop(vec![path.with_extension("txt")]), None);
+	let deadline = Instant::now() + Duration::from_secs(5);
+	let request = loop {
+		if let Some(request) = shell.resolved() {
+			break request;
+		}
+		assert!(Instant::now() < deadline);
+		std::thread::yield_now();
+	};
+	assert!(matches!(request.destination, folder::Destination::Archive(p, _) if p == path));
+	assert_eq!(request.reveal.as_deref(), Some("folder/two.txt"));
+	fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn newer_valid_drop_suppresses_older_results_in_any_order() {
+	let ctx = egui::Context::default();
+	let mut shell = Shell::new(&ctx, Settings::default(), None);
+	let (old, first) = std::sync::mpsc::channel();
+	let (new, second) = std::sync::mpsc::channel();
+	shell.resolving.extend([first, second]);
+	new.send(Some(Opening {
+		destination: folder::Destination::Folder("new".into(), None),
+		reveal: None,
+	}))
+	.unwrap();
+	assert!(
+		matches!(shell.resolved().unwrap().destination, folder::Destination::Folder(p, _) if p == Path::new("new"))
+	);
+	assert!(old.send(None).is_err());
+	assert!(shell.resolving.is_empty());
+}
+
+#[test]
+fn hex_checks_the_crc_before_and_after_full_preview() {
+	for bytes in [vec![42; 6], vec![42; 400_000]] {
+		let path = fixture("crc-hex", &[("bad.xml", &bytes), ("good.xml", &bytes)]);
+		let ar = browse::load(&path).unwrap();
+		let ctx = egui::Context::default();
+		let mut pane = preview::Pane::default();
+		for (index, tab) in [
+			(0, DetailTab::Hex),
+			(0, DetailTab::Preview),
+			(0, DetailTab::Hex),
+			(1, DetailTab::Hex),
+		] {
+			let deadline = Instant::now() + Duration::from_secs(5);
+			loop {
+				pane.update(&ctx, &ar, index, tab);
+				if !pane.pending() {
+					let result = pane.update(&ctx, &ar, index, tab).unwrap();
+					if index == 0 {
+						assert!(matches!(&result.kind, preview::Kind::Message(m) if m.contains("CRC")));
+						assert!(result.hex.is_empty());
+					} else {
+						assert_eq!(result.hex, bytes[..bytes.len().min(512)]);
+					}
+					break;
+				}
+				assert!(Instant::now() < deadline);
+				std::thread::yield_now();
+			}
+		}
+		drop(pane);
+		drop(ar);
+		fs::remove_file(path).unwrap();
+	}
+}
+
+#[test]
+fn font_preview_replaces_and_releases_the_sample() {
+	let path = fixture(
+		"fonts",
+		&[
+			("one.ttf", include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf")),
+			("two.ttf", include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf")),
+		],
+	);
+	let ar = browse::load(&path).unwrap();
+	let ctx = egui::Context::default();
+	let settings = Settings::default();
+	theme::install(&ctx, &settings.look, settings.density);
+	let mut pane = preview::Pane::default();
+	let base = theme::fonts().font_data.len();
+	for i in 0..2 {
+		let deadline = Instant::now() + Duration::from_secs(5);
+		let mut shown = false;
+		while !shown {
+			let mut output = ctx.run_ui(Default::default(), |ui| {
+				ui.label("Sample");
+				if let Some(p) = pane.update(&ctx, &ar, i, DetailTab::Preview) {
+					let preview::Kind::Font { face, .. } = &p.kind else {
+						panic!("expected a font")
+					};
+					ui.fonts(|fonts| {
+						let data = &fonts.definitions().font_data;
+						assert_eq!(data.len(), base + 1);
+						assert!(data.values().any(|f| Arc::ptr_eq(f, face)));
+					});
+					preview::show(ui, p, None);
+					shown = true;
+				}
+			});
+			output.textures_delta.clear();
+			assert!(Instant::now() < deadline);
+		}
+	}
+	pane.clear();
+	let mut output = ctx.run_ui(Default::default(), |ui| {
+		assert_eq!(ui.fonts(|fonts| fonts.definitions().font_data.len()), base);
+	});
+	output.textures_delta.clear();
+	drop(ar);
+	fs::remove_file(path).unwrap();
+}

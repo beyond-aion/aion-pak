@@ -113,6 +113,7 @@ pub struct FolderView {
 	pub rows: Vec<Row>,
 	pub selection: BTreeSet<PathBuf>,
 	pub error: Option<String>,
+	select_after_listing: bool,
 	listing: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<Row>>>>,
 	/// Whether the current directory or one below it holds an archive: what "Extract every archive" works on.
 	paks_below: Arc<OnceLock<bool>>,
@@ -137,6 +138,7 @@ impl FolderView {
 			rows: Vec::new(),
 			selection: BTreeSet::new(),
 			error: None,
+			select_after_listing: false,
 			listing: None,
 			paks_below: Arc::default(),
 			anchor: None,
@@ -165,6 +167,7 @@ impl FolderView {
 
 	fn rescan(&mut self, ctx: &egui::Context) {
 		self.rows.clear();
+		self.select_after_listing = false;
 		self.error = None;
 		self.paks_below = Arc::default();
 		let (send, receive) = std::sync::mpsc::channel();
@@ -214,6 +217,9 @@ impl FolderView {
 			Err(_) => self.error = Some("The directory could not be read.".into()),
 		}
 		self.listing = None;
+		if std::mem::take(&mut self.select_after_listing) {
+			self.select_all_shown();
+		}
 		let has_pak = self.rows.iter().any(|row| !row.is_dir);
 		self.paks_below = if has_pak || self.rows.is_empty() {
 			Arc::new(OnceLock::from(has_pak))
@@ -312,6 +318,10 @@ impl FolderView {
 	}
 
 	pub fn select_all_shown(&mut self) {
+		if self.listing.is_some() {
+			self.select_after_listing = true;
+			return;
+		}
 		self.selection = self
 			.shown()
 			.into_iter()
@@ -608,6 +618,27 @@ mod tests {
 		assert!(view.selection.is_empty());
 		assert_eq!(view.cursor.as_deref(), Some(Path::new("Data/Skills")));
 		assert!(*view.paks_below.wait());
+		fs::remove_dir_all(root).unwrap();
+	}
+
+	#[test]
+	fn select_all_during_listing_applies_only_to_the_requested_folder() {
+		let ctx = egui::Context::default();
+		let root = std::env::temp_dir().join(format!("aionpak-select-{}", std::process::id()));
+		touch(&root.join("first/a.pak"));
+		touch(&root.join("first/b.pak"));
+		touch(&root.join("second/a.pak"));
+		let mut view = FolderView::open(&ctx, root.clone(), None);
+		view.enter(&ctx, "first".into());
+		view.filter = "a*".into();
+		view.select_all_shown();
+		finish(&mut view, &ctx);
+		assert_eq!(view.selected_paks(), [PathBuf::from("first/a.pak")]);
+		view.enter(&ctx, "first".into());
+		view.select_all_shown();
+		view.enter(&ctx, "second".into());
+		finish(&mut view, &ctx);
+		assert!(view.selection.is_empty());
 		fs::remove_dir_all(root).unwrap();
 	}
 

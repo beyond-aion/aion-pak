@@ -176,7 +176,7 @@ enum TableAction {
 enum WorkspaceAction {
 	Nothing,
 	Open(PathBuf),
-	OpenInFolder(PathBuf),
+	OpenInFolder(PathBuf, Option<String>),
 	CheckCrcs,
 	ExtractAll,
 	ExtractShown,
@@ -185,8 +185,14 @@ enum WorkspaceAction {
 	ExtractPaks,
 }
 
+struct Opening {
+	destination: folder::Destination,
+	reveal: Option<String>,
+}
+
 struct Loading {
 	path: PathBuf,
+	reveal: Option<String>,
 	receiver: Receiver<Result<Archive, String>>,
 }
 
@@ -245,7 +251,7 @@ pub struct Shell {
 	contents: contents::Contents,
 	open_error: Option<String>,
 	loading: Option<Loading>,
-	resolving: Option<Receiver<Option<folder::Destination>>>,
+	resolving: Vec<Receiver<Option<Opening>>>,
 	recent: folder::Recent,
 	filter: String,
 	/// The folder of the open archive being shown: its key, empty for the top, and its names for the breadcrumb.
@@ -287,8 +293,6 @@ pub struct Shell {
 	compare_view: compare_view::CompareView,
 	search_form: forms::SearchForm,
 	search_view: search_view::SearchView,
-	/// An entry to show once the archive being opened for it has loaded: the archive and the entry's name.
-	pending_reveal: Option<(PathBuf, String)>,
 	extract_bar: forms::ExtractBar,
 	pak_form: forms::PakForm,
 	convert_form: forms::ConvertForm,
@@ -320,7 +324,7 @@ impl Shell {
 			contents: contents::Contents::default(),
 			open_error: None,
 			loading: None,
-			resolving: None,
+			resolving: Vec::new(),
 			recent: Default::default(),
 			filter: String::new(),
 			folder_key: String::new(),
@@ -349,7 +353,6 @@ impl Shell {
 			compare_view: compare_view::CompareView::default(),
 			search_form: forms::SearchForm::default(),
 			search_view: search_view::SearchView::default(),
-			pending_reveal: None,
 			pak_form: forms::PakForm::default(),
 			convert_form: forms::ConvertForm::default(),
 			compare_form: forms::CompareForm::default(),
@@ -401,7 +404,7 @@ impl Shell {
 		let filter = parts.next().unwrap_or_default().to_owned();
 		let row = parts.next().and_then(|row| row.parse::<usize>().ok());
 		// The archive loads on a thread; wait for it here, it is a debug aid.
-		while self.loading.is_some() || self.resolving.is_some() {
+		while self.loading.is_some() || !self.resolving.is_empty() {
 			self.poll(ctx);
 			std::thread::sleep(Duration::from_millis(20));
 		}
@@ -417,34 +420,60 @@ impl Shell {
 	/// folder if one was open. Nothing when it is gone, so the start screen shows instead.
 	fn reopen_last(&mut self, ctx: &egui::Context) {
 		if let Some(path) = self.settings.recent.first() {
-			self.resolve(ctx, folder::Request::Restore(path.clone(), self.settings.last_archive.clone()));
+			self.resolve(
+				ctx,
+				folder::Request::Restore(path.clone(), self.settings.last_archive.clone()),
+				None,
+			);
 		}
 	}
 
 	fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
-		self.resolve(ctx, folder::Request::Open(path));
+		self.resolve(ctx, folder::Request::Open(path), None);
 	}
 
-	fn resolve(&mut self, ctx: &egui::Context, request: folder::Request) {
+	fn resolve(&mut self, ctx: &egui::Context, request: folder::Request, reveal: Option<String>) {
+		// A drop may contain nothing we can open. It supersedes earlier requests only once validated.
+		if !matches!(request, folder::Request::Drop(_)) {
+			self.resolving.clear();
+			self.loading = None;
+		}
 		let (send, receive) = std::sync::mpsc::channel();
-		self.resolving = Some(receive);
+		self.resolving.push(receive);
 		let ctx = ctx.clone();
 		std::thread::spawn(move || {
-			if send.send(request.resolve()).is_ok() {
+			let target = request.resolve().map(|destination| Opening { destination, reveal });
+			if send.send(target).is_ok() {
 				ctx.request_repaint();
 			}
 		});
 	}
 
-	fn navigate(&mut self, ctx: &egui::Context, target: folder::Destination) {
+	fn resolved(&mut self) -> Option<Opening> {
+		for i in (0..self.resolving.len()).rev() {
+			match self.resolving[i].try_recv() {
+				Ok(Some(target)) => {
+					self.resolving.drain(..=i);
+					return Some(target);
+				}
+				Err(TryRecvError::Empty) => {}
+				_ => {
+					self.resolving.remove(i);
+				}
+			}
+		}
+		None
+	}
+
+	fn navigate(&mut self, ctx: &egui::Context, target: Opening) {
 		self.section = Section::Browse;
 		self.close_archive();
 		self.open_error = None;
-		match target {
+		match target.destination {
 			folder::Destination::Archive(path, root) => {
 				self.folder = Some(FolderView::open(ctx, root, Some(&path)));
 				self.remember(&path);
-				self.open_archive(ctx, path);
+				self.open_archive(ctx, path, target.reveal);
 			}
 			folder::Destination::Folder(path, archive) => {
 				self.log_line(false, format!("opened folder {}", path.display()));
@@ -452,14 +481,13 @@ impl Shell {
 				self.contents = contents::Contents::default();
 				self.folder = Some(FolderView::open(ctx, path, archive.as_deref()));
 				if let Some(path) = archive {
-					self.open_archive(ctx, path);
+					self.open_archive(ctx, path, None);
 				}
 			}
 		}
 	}
 
-	fn open_archive(&mut self, ctx: &egui::Context, path: PathBuf) {
-		self.resolving = None;
+	fn open_archive(&mut self, ctx: &egui::Context, path: PathBuf, reveal: Option<String>) {
 		crate::last_browse(&path, None);
 		self.stop_form_scan();
 		let (sender, receiver) = std::sync::mpsc::channel();
@@ -469,7 +497,7 @@ impl Shell {
 			let _ = sender.send(browse::load(&worker_path));
 			worker_ctx.request_repaint();
 		});
-		self.loading = Some(Loading { path, receiver });
+		self.loading = Some(Loading { path, reveal, receiver });
 		self.open_error = None;
 	}
 
@@ -564,6 +592,7 @@ impl Shell {
 
 	/// One folder up inside the archive, or back to the client folder from its top.
 	fn go_up(&mut self) {
+		self.resolving.clear();
 		if self.folder_key.is_empty() {
 			if self.folder.is_some() {
 				self.close_archive();
@@ -726,15 +755,8 @@ impl Shell {
 			self.log_line(true, error);
 			self.log_open = true;
 		}
-		if let Some(receiver) = &self.resolving {
-			match receiver.try_recv() {
-				Ok(Some(target)) => {
-					self.resolving = None;
-					self.navigate(ctx, target);
-				}
-				Err(TryRecvError::Empty) => {}
-				_ => self.resolving = None,
-			}
+		if let Some(target) = self.resolved() {
+			self.navigate(ctx, target);
 		}
 		if let Some(folder) = &mut self.folder {
 			folder.poll(ctx);
@@ -749,8 +771,9 @@ impl Shell {
 				}
 			}
 		}
-		if let Some(result) = loaded {
-			let path = self.loading.take().map(|loading| loading.path);
+		if let Some(result) = loaded
+			&& let Some(Loading { path, reveal, .. }) = self.loading.take()
+		{
 			match result {
 				Ok(mut archive) => {
 					self.close_archive();
@@ -763,8 +786,7 @@ impl Shell {
 					let opened = archive.path.clone();
 					self.archive = Some(archive);
 					self.refilter();
-					if let Some((path, entry)) = self.pending_reveal.take()
-						&& path == opened
+					if let Some(entry) = reveal
 						&& let Some(index) = self.archive.as_ref().and_then(|a| a.rows.iter().position(|row| row.name == entry))
 					{
 						self.reveal_entry(index);
@@ -779,12 +801,9 @@ impl Shell {
 					}
 				}
 				Err(error) => {
-					if let Some(path) = path {
-						// A recent entry that no longer opens is not worth offering again.
-						self.settings.recent.retain(|known| *known != path);
-						self.save_settings();
-					}
-					self.pending_reveal = None;
+					// A recent entry that no longer opens is not worth offering again.
+					self.settings.recent.retain(|known| *known != path);
+					self.save_settings();
 					self.open_error = Some(error);
 				}
 			}
@@ -846,7 +865,7 @@ impl Shell {
 		});
 		// A folder or a .pak opens; anything else dropped is ignored rather than reported as a broken archive.
 		if !dropped.is_empty() {
-			self.resolve(ctx, folder::Request::Drop(dropped));
+			self.resolve(ctx, folder::Request::Drop(dropped), None);
 		}
 	}
 
@@ -1454,6 +1473,7 @@ impl Shell {
 		let mut back_to = None;
 		let jump = breadcrumb(ui, pal, archive, &self.folder_names, searching, &outside, &mut back_to);
 		if let Some(dir) = back_to {
+			self.resolving.clear();
 			self.close_archive();
 			if let Some(folder) = &mut self.folder {
 				folder.enter(ui.ctx(), dir);
@@ -1586,6 +1606,8 @@ impl Shell {
 			folder.select_all_shown();
 		}
 		if let Some(dir) = folder.breadcrumb(ui, pal) {
+			self.resolving.clear();
+			self.loading = None;
 			folder.enter(ui.ctx(), dir);
 		}
 		ui.add_space(4.0);
@@ -1606,8 +1628,12 @@ impl Shell {
 		theme::card(pal).inner_margin(Margin::same(6)).show(&mut list, |ui| {
 			match folder.ui(ui, pal) {
 				FolderAction::None => {}
-				FolderAction::Enter(dir) => folder.enter(ui.ctx(), dir),
-				FolderAction::Open(path) => *action = WorkspaceAction::OpenInFolder(path),
+				FolderAction::Enter(dir) => {
+					self.resolving.clear();
+					self.loading = None;
+					folder.enter(ui.ctx(), dir);
+				}
+				FolderAction::Open(path) => *action = WorkspaceAction::OpenInFolder(path, None),
 				FolderAction::Pick { path, ctrl, shift } => folder.select(path, ctrl, shift),
 			}
 		});
@@ -1623,9 +1649,8 @@ impl Shell {
 				.inner;
 			match entry {
 				Some(contents::Action::Show(path, name)) => {
-					self.pending_reveal = Some((folder.root.join(&path), name));
 					self.detail_tab = DetailTab::Preview;
-					*action = WorkspaceAction::OpenInFolder(path);
+					*action = WorkspaceAction::OpenInFolder(path, Some(name));
 				}
 				Some(contents::Action::Open(index, mode)) => {
 					if let Err(error) = self.contents.launch(&self.launcher, index, mode) {
@@ -1695,10 +1720,11 @@ impl Shell {
 		match action {
 			WorkspaceAction::Nothing => {}
 			WorkspaceAction::Open(path) => self.open(ctx, path),
-			WorkspaceAction::OpenInFolder(path) => {
+			WorkspaceAction::OpenInFolder(path, reveal) => {
 				if let Some(folder) = &self.folder {
 					let full = folder.root.join(path);
-					self.open_archive(ctx, full);
+					self.resolving.clear();
+					self.open_archive(ctx, full, reveal);
 				}
 			}
 			WorkspaceAction::CheckCrcs => {
@@ -2212,13 +2238,13 @@ impl Shell {
 	fn reveal(&mut self, ctx: &egui::Context, archive: PathBuf, entry: String) {
 		let open = self.archive.as_ref().is_some_and(|open| open.path == archive);
 		if open {
-			self.pending_reveal = None;
+			self.resolving.clear();
+			self.loading = None;
 			if let Some(index) = self.archive.as_ref().and_then(|open| open.rows.iter().position(|row| row.name == entry)) {
 				self.reveal_entry(index);
 			}
 		} else {
-			self.pending_reveal = Some((archive.clone(), entry));
-			self.open(ctx, archive);
+			self.resolve(ctx, folder::Request::Open(archive), Some(entry));
 		}
 	}
 
@@ -2496,7 +2522,7 @@ impl eframe::App for Shell {
 		self.handed_drag |= resize_handles(ui);
 		window_border(ui);
 
-		if self.resolving.is_some() || self.loading.is_some() || self.busy() || self.form_scan.is_some() {
+		if !self.resolving.is_empty() || self.loading.is_some() || self.busy() || self.form_scan.is_some() {
 			ui.ctx().request_repaint_after(Duration::from_millis(60));
 		}
 		pointing_hand(ui.ctx());

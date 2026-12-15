@@ -308,7 +308,7 @@ fn family(name: &str) -> FontFamily {
 	FontFamily::Name(name.into())
 }
 
-fn fonts() -> FontDefinitions {
+pub(crate) fn fonts() -> FontDefinitions {
 	let mut fonts = FontDefinitions::default();
 	let faces: [(&str, &'static [u8]); 5] = [
 		("plex", include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf")),

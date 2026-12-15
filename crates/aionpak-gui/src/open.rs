@@ -17,7 +17,7 @@ impl Launcher {
 	pub fn new(ctx: egui::Context) -> Self {
 		let (send, errors) = std::sync::mpsc::channel();
 		Self {
-			queue: Default::default(),
+			queue: crate::worker::Queue::background(),
 			ctx,
 			send,
 			errors,
