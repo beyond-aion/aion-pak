@@ -1,6 +1,7 @@
 //! The shell: title bar, section rail, content and the status bar at the bottom.
 
 mod contents;
+mod extract_dialog;
 #[cfg(test)]
 mod responsive_tests;
 
@@ -1786,58 +1787,6 @@ impl Shell {
 			return HashSet::new();
 		};
 		expand(archive, keys.iter()).map(|index| archive.rows[index].name.clone()).collect()
-	}
-
-	fn show_extract_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
-		let Some(dialog) = &self.extract_dialog else { return };
-		let mut decision = None;
-		let response = egui::Modal::new(egui::Id::unique("extraction-dialog")).show(ctx, |ui| {
-			ui.set_width(460.0);
-			match dialog {
-				ExtractDialog::Replace(q) => {
-					let title = if q.count == 1 { "Replace 1 file?".to_owned() } else { format!("Replace {} files?", q.count) };
-					ui.heading(title);
-					ui.add_space(6.0);
-					ui.label("Files with the same names already exist in");
-					ui.add(Label::new(theme::mono(q.out.display().to_string())).wrap());
-					ui.add_space(8.0);
-					for path in &q.examples {
-						let name = path.display().to_string();
-						ui.add(Label::new(theme::mono(&name).color(pal.text_dim)).truncate()).on_hover_text(name);
-					}
-					if q.count > q.examples.len() {
-						ui.label(format!("… and {} more", q.count - q.examples.len()));
-					}
-					ui.add_space(8.0);
-					ui.label("Replace these files and keep all other files? Cancel stops the entire extraction before any files are written.");
-					ui.add_space(12.0);
-					ui.horizontal(|ui| {
-						if ui.button("Cancel").clicked() {
-							decision = Some(false);
-						}
-						if theme::add_primary(ui, true, theme::primary(pal, "Replace")).clicked() {
-							decision = Some(true);
-						}
-					});
-				}
-				ExtractDialog::Error(message) => {
-					ui.heading("Extraction problem");
-					ui.add_space(8.0);
-					ui.add(Label::new(message).wrap());
-					if ui.button("Close").clicked() {
-						decision = Some(false);
-					}
-				}
-			}
-		});
-		if response.should_close() {
-			decision = Some(false);
-		}
-		if let Some(replace) = decision
-			&& let Some(ExtractDialog::Replace(q)) = self.extract_dialog.take()
-		{
-			let _ = q.answer.send(replace);
-		}
 	}
 
 	/// The options of an extraction, asking for a destination if there is none yet.

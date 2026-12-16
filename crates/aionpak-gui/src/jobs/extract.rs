@@ -15,9 +15,14 @@ pub struct ExtractRequest {
 
 pub struct Overwrite {
 	pub out: PathBuf,
-	pub count: usize,
-	pub examples: Vec<PathBuf>,
-	pub answer: mpsc::Sender<bool>,
+	pub files: Vec<PathBuf>,
+	pub answer: mpsc::Sender<(bool, Vec<PathBuf>)>,
+}
+
+impl Overwrite {
+	pub fn respond(self, replace: bool) {
+		let _ = self.answer.send((replace, self.files));
+	}
 }
 
 enum Source {
@@ -62,14 +67,14 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 		let result = match source {
 			Source::Archive(reader, label) => {
 				check.archive(&reader, out, options.filter, &progress)?;
-				if !check.confirm(out, ask, &progress) {
+				let Some(approved) = check.confirm(out, ask, &progress) else {
 					return Ok("cancelled".into());
-				}
+				};
 				let (files, bytes) = ops::totals(&reader, options.filter);
 				progress.add_total(files, bytes);
 				progress.archives_total.store(1, Relaxed);
 				progress.set_current(&label);
-				ops::extract_with(&reader, &label, out, &options, &progress, Some(&check.files))
+				ops::extract_with(&reader, &label, out, &options, &progress, Some(&approved))
 					.map_err(|e| e.to_string())?;
 				progress.archives_done.store(1, Relaxed);
 				format!("{files} files into {}", out.display())
@@ -97,10 +102,10 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 						}
 					}
 				}
-				if !check.confirm(out, ask, &progress) {
+				let Some(approved) = check.confirm(out, ask, &progress) else {
 					return Ok("cancelled".into());
-				}
-				match tree::extract_paks_with(&root, out, &paks, &options, &progress, Some(&check.files)) {
+				};
+				match tree::extract_paks_with(&root, out, &paks, &options, &progress, Some(&approved)) {
 					Ok(()) => {}
 					Err(aionpak_commons::Error::Cancelled) => return Ok("cancelled".into()),
 					Err(e) => return Err(e.to_string()),
@@ -120,7 +125,7 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 
 #[derive(Default)]
 struct Check {
-	files: HashSet<PathBuf>,
+	files: Vec<PathBuf>,
 	directories: std::collections::HashMap<PathBuf, bool>,
 }
 
@@ -167,7 +172,7 @@ impl Check {
 
 	fn file(&mut self, path: PathBuf) -> Result<(), String> {
 		if exists_as(&path, false)? {
-			self.files.insert(path);
+			self.files.push(path);
 		}
 		Ok(())
 	}
@@ -202,38 +207,37 @@ impl Check {
 		Ok(())
 	}
 
-	fn confirm(&mut self, out: &Path, ask: mpsc::Sender<Overwrite>, progress: &Progress) -> bool {
+	fn confirm(self, out: &Path, ask: mpsc::Sender<Overwrite>, progress: &Progress) -> Option<HashSet<PathBuf>> {
 		if progress.cancelled() {
-			return false;
+			return None;
 		}
-		self.directories = Default::default();
+		drop(self.directories);
 		if self.files.is_empty() {
-			return true;
+			return Some(HashSet::new());
 		}
 		let (answer, replies) = mpsc::channel();
+		// Transfer the paths to the dialog and back so large selections need no second copy.
+		let mut files = self.files;
+		files.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+		files.dedup();
 		let question = Overwrite {
 			out: out.to_owned(),
-			count: self.files.len(),
-			examples: self
-				.files
-				.iter()
-				.take(5)
-				.map(|p| p.strip_prefix(out).unwrap_or(p).to_owned())
-				.collect(),
+			files,
 			answer,
 		};
 		progress.set_current("Waiting for confirmation…");
-		if ask.send(question).is_err() {
-			return false;
-		}
+		ask.send(question).ok()?;
 		while !progress.cancelled() {
 			match replies.recv_timeout(std::time::Duration::from_millis(100)) {
-				Ok(true) => return !progress.cancelled(),
+				Ok((true, files)) if !progress.cancelled() => {
+					let approved = files.into_iter().collect();
+					return (!progress.cancelled()).then_some(approved);
+				}
 				Err(mpsc::RecvTimeoutError::Timeout) => {}
 				_ => break,
 			}
 		}
 		progress.cancel();
-		false
+		None
 	}
 }

@@ -412,12 +412,11 @@ fn replacement_is_limited_to_confirmed_paths_and_respects_selection() {
 	for cancel in [false, true] {
 		let job = start(None);
 		let q = question(&job);
-		assert_eq!(q.count, 2);
-		assert!(q.examples.contains(&PathBuf::from(".aionpak")));
+		assert_eq!(q.files, [manifest.clone(), one.clone()]);
 		if cancel {
 			job.progress.cancel();
 		} else {
-			q.answer.send(false).unwrap();
+			q.respond(false);
 		}
 		assert_eq!(extraction_done(&job).unwrap(), "cancelled");
 		assert_eq!(fs::read(&one).unwrap(), b"old");
@@ -426,7 +425,7 @@ fn replacement_is_limited_to_confirmed_paths_and_respects_selection() {
 	let job = start(None);
 	let q = question(&job);
 	fs::write(&two, "late").unwrap();
-	q.answer.send(true).unwrap();
+	q.respond(true);
 	extraction_done(&job).unwrap();
 	assert_eq!(job.progress.error_count(), 1);
 	assert_eq!(fs::read(&two).unwrap(), b"late");
@@ -436,7 +435,7 @@ fn replacement_is_limited_to_confirmed_paths_and_respects_selection() {
 	let link = out.join("linked");
 	fs::hard_link(&two, &link).unwrap();
 	let job = start(None);
-	question(&job).answer.send(true).unwrap();
+	question(&job).respond(true);
 	extraction_done(&job).unwrap();
 	assert_eq!(job.progress.error_count(), 0);
 	assert_eq!(fs::read(&link).unwrap(), b"late");
@@ -472,8 +471,8 @@ fn tree_confirms_once_before_the_first_batch_and_keeps_unrelated_files() {
 	fs::create_dir(&last).unwrap();
 	fs::write(last.join("one"), "old").unwrap();
 	fs::write(last.join("other"), "keep").unwrap();
-	for replace in [false, true] {
-		let job = jobs::extract_folder(
+	let start = || {
+		jobs::extract_folder(
 			root.clone(),
 			PathBuf::new(),
 			None,
@@ -482,12 +481,14 @@ fn tree_confirms_once_before_the_first_batch_and_keeps_unrelated_files() {
 				decode: None,
 				filter: None,
 			},
-		);
+		)
+	};
+	for replace in [false, true] {
+		let job = start();
 		let q = question(&job);
-		assert_eq!(q.count, 1);
-		assert_eq!(q.examples, [PathBuf::from("65.pak/one")]);
+		assert_eq!(q.files, [last.join("one")]);
 		assert!(!out.join("00.pak").exists());
-		q.answer.send(replace).unwrap();
+		q.respond(replace);
 		extraction_done(&job).unwrap();
 		assert_eq!(job.progress.error_count(), 0);
 		assert_eq!(job.files(), if replace { (66, 66) } else { (0, 0) });
@@ -497,6 +498,17 @@ fn tree_confirms_once_before_the_first_batch_and_keeps_unrelated_files() {
 			if replace { b"new" } else { b"old" }
 		);
 	}
+	let job = start();
+	let q = question(&job);
+	let expected: Vec<_> = (0..66)
+		.flat_map(|i| {
+			let dir = out.join(format!("{i:02}.pak"));
+			[dir.join(".aionpak"), dir.join("one")]
+		})
+		.collect();
+	assert_eq!(q.files, expected);
+	q.respond(false);
+	assert_eq!(extraction_done(&job).unwrap(), "cancelled");
 	fs::remove_dir_all(root).unwrap();
 	fs::remove_dir_all(out).unwrap();
 	fs::remove_file(path).unwrap();
@@ -509,8 +521,7 @@ fn escape_declines_replacement_and_closes_extraction_errors() {
 	let (answer, replies) = std::sync::mpsc::channel();
 	shell.extract_dialog = Some(ExtractDialog::Replace(jobs::Overwrite {
 		out: PathBuf::from("output"),
-		count: 1,
-		examples: vec![PathBuf::from("one")],
+		files: vec![PathBuf::from("output/one")],
 		answer,
 	}));
 	for _ in 0..2 {
@@ -531,5 +542,5 @@ fn escape_declines_replacement_and_closes_extraction_errors() {
 		}
 		shell.extract_dialog = Some(ExtractDialog::Error("Destination is unavailable".into()));
 	}
-	assert!(!replies.try_recv().unwrap());
+	assert!(!replies.try_recv().unwrap().0);
 }
