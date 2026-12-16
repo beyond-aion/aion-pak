@@ -6,6 +6,7 @@ use crate::ops::{self, ExtractOptions, PakOptions};
 use crate::pak::PakReader;
 use crate::progress::Progress;
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -54,7 +55,36 @@ pub fn extract_paks(
 	opts: &ExtractOptions,
 	progress: &Progress,
 ) -> Result<()> {
+	extract_paks_with(root, out, paks, opts, progress, None)
+}
+
+/// Keep enough archives for parallel work without mapping an entire client at once.
+pub fn extract_paks_with(
+	root: &Path,
+	out: &Path,
+	paks: &[PathBuf],
+	opts: &ExtractOptions,
+	progress: &Progress,
+	approved: Option<&HashSet<PathBuf>>,
+) -> Result<()> {
 	progress.archives_total.fetch_add(paks.len() as u64, Relaxed);
+	for batch in paks.chunks(64) {
+		if progress.cancelled() {
+			return Err(Error::Cancelled);
+		}
+		extract_batch(root, out, batch, opts, progress, approved)?;
+	}
+	Ok(())
+}
+
+fn extract_batch(
+	root: &Path,
+	out: &Path,
+	paks: &[PathBuf],
+	opts: &ExtractOptions,
+	progress: &Progress,
+	approved: Option<&HashSet<PathBuf>>,
+) -> Result<()> {
 	let readers: Vec<_> = paks
 		.par_iter()
 		.filter_map(|rel| match PakReader::open(&root.join(rel)) {
@@ -88,14 +118,14 @@ pub fn extract_paks(
 		progress.set_current(&label);
 		let target = out.join(rel);
 		// Folders named after an archive are ours: with --force an old extraction is replaced, not merged into.
-		if opts.force
+		if approved.is_none() && opts.force
 			&& target.is_dir()
 			&& let Err(e) = std::fs::remove_dir_all(&target)
 		{
 			progress.error(format!("{label}: {e}"));
 			return Ok(());
 		}
-		if let Err(e) = ops::extract(reader, &label, &target, opts, progress) {
+		if let Err(e) = ops::extract_with(reader, &label, &target, opts, progress, approved) {
 			if matches!(e, Error::Cancelled) {
 				return Err(Error::Cancelled);
 			}

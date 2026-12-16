@@ -36,6 +36,8 @@ HTML into plain text you can edit, and packs your changes back.
    on Linux (make it executable with `chmod +x aionpak-linux`). Nothing to install.
 2. Start it and drop a `.pak` file, or your client's folder, onto the window.
 3. Press **Extract all**. Leave **Decode XML and HTML** on to get readable text.
+   If files would be replaced, review the destination and file count before confirming. Cancelling here writes
+   nothing. The window keeps unrelated files, so use a separate folder if you plan to pack the result.
 4. Edit what you need.
 5. Open **Pack**, choose the extracted folder and the archive to write, and press **Pack**. If you extracted
    the whole client, choose **Whole client tree** instead.
@@ -71,7 +73,8 @@ aionpak pack    skills -o Data/skills/skills.pak        # pack it back
 
 The commands are `list`, `extract`, `pack`, `repack`, `decode`, `encode`, `search`, `verify`, `compare` and
 `optimize`; `aionpak <command> --help` explains each with an example. For servers and scripts, Releases also carry
-`aionpak-cli`, the same without the window.
+`aionpak-cli`, the same without the window. Command-line extraction still requires an explicit `--force` for a
+non-empty archive destination. For a tree, this replaces each matching `.pak/` folder including its extra files.
 
 ## Building
 

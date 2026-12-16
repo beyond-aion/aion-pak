@@ -9,7 +9,7 @@ use crate::progress::Progress;
 use crate::xml::{self, Encoding, Form};
 use rayon::prelude::*;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -44,7 +44,19 @@ pub fn totals(pak: &PakReader, filter: Option<&NameFilter>) -> (u64, u64) {
 /// Extracts every entry under `out`, keeping the archive's folders, and writes the manifest.
 /// Per-entry failures are reported to `progress` and do not stop the rest.
 pub fn extract(pak: &PakReader, label: &str, out: &Path, opts: &ExtractOptions, progress: &Progress) -> Result<()> {
-	if !opts.force && !is_empty_dir(out) {
+	extract_with(pak, label, out, opts, progress, None)
+}
+
+/// With an approval set, merge into the destination and atomically refuse unapproved existing paths.
+pub fn extract_with(
+	pak: &PakReader,
+	label: &str,
+	out: &Path,
+	opts: &ExtractOptions,
+	progress: &Progress,
+	approved: Option<&HashSet<PathBuf>>,
+) -> Result<()> {
+	if approved.is_none() && !opts.force && !is_empty_dir(out) {
 		return Err(Error::Format(format!(
 			"{} is not empty; files left there from before would be packed with the rest (--force to extract anyway)",
 			out.display()
@@ -100,7 +112,7 @@ pub fn extract(pak: &PakReader, label: &str, out: &Path, opts: &ExtractOptions, 
 				let name = names::to_text(&e.name);
 				let decode = opts.decode.filter(|_| xml::is_xml_name(&name));
 				if decode.is_none() && e.method == METHOD_STORE {
-					let written = write_stored(pak, e, path);
+					let written = write_stored(pak, e, path, approved);
 					done(progress);
 					return match written {
 						Ok(()) => {
@@ -123,18 +135,20 @@ pub fn extract(pak: &PakReader, label: &str, out: &Path, opts: &ExtractOptions, 
 				// What was read passed the CRC check, so only decoded text needs a new CRC.
 				entry.crc = e.crc;
 				if let Some(enc) = decode {
-					match xml::decode(buf, &name, enc) {
+					match xml::decode_view(buf, &name, enc) {
 						Ok(d) => {
 							entry.form = Some(d.form);
 							entry.utf8 = d.utf8;
 							decoded = d.text;
 							data = &decoded;
-							entry.crc = crc32fast::hash(data);
+							if matches!(decoded, Cow::Owned(_)) {
+								entry.crc = crc32fast::hash(data);
+							}
 						}
 						Err(err) => progress.warn(format!("{label}: {name}: left as is, {err}")),
 					}
 				}
-				let written = fs::write(path, data);
+				let written = write_output(path, approved, |file| file.write_all(data));
 				done(progress);
 				match written {
 					Ok(()) => Some(entry),
@@ -147,20 +161,57 @@ pub fn extract(pak: &PakReader, label: &str, out: &Path, opts: &ExtractOptions, 
 		)
 		.collect();
 
+	// A cancelled or failed merge must not replace the previous manifest with a partial one.
+	if approved.is_some() && (progress.cancelled() || results.iter().any(Option::is_none)) {
+		return Ok(());
+	}
 	if opts.filter.is_none() {
 		let entries = results.into_iter().flatten().collect();
-		Manifest {
+		let manifest = Manifest {
 			flavor: pak.flavor(),
 			source: Source::of(pak.path()),
 			entries,
-		}
-		.save(out)?;
+		};
+		let text = manifest.to_text();
+		write_output(&out.join(manifest::FILE_NAME), approved, |file| file.write_all(text.as_bytes()))?;
 	}
 	Ok(())
 }
 
+fn write_output(
+	path: &Path,
+	approved: Option<&HashSet<PathBuf>>,
+	write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+	let Some(paths) = approved else {
+		return write(&mut fs::File::create(path)?);
+	};
+	if !paths.contains(path) {
+		let mut file = fs::File::create_new(path)?;
+		let result = write(&mut file);
+		if result.is_err() {
+			drop(file);
+			let _ = fs::remove_file(path);
+		}
+		return result;
+	}
+	// Stage replacements next to the destination. A failed write keeps the original intact,
+	// and replacing a hard link never truncates the other name.
+	static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+	let id = NEXT.fetch_add(1, Relaxed);
+	let tmp = path.with_file_name(format!(".aionpak-{}-{id}.tmp", std::process::id()));
+	let mut file = fs::File::create_new(&tmp)?;
+	let result = write(&mut file);
+	drop(file);
+	let result = result.and_then(|()| fs::rename(&tmp, path));
+	if result.is_err() {
+		let _ = fs::remove_file(tmp);
+	}
+	result
+}
+
 /// Writes a stored entry straight from the archive, checking its CRC on the way.
-fn write_stored(pak: &PakReader, e: &Entry, path: &Path) -> Result<()> {
+fn write_stored(pak: &PakReader, e: &Entry, path: &Path, approved: Option<&HashSet<PathBuf>>) -> Result<()> {
 	let (head, tail) = pak.split(e)?;
 	let head = head.as_slice();
 	if head.len() + tail.len() != e.size as usize {
@@ -173,9 +224,10 @@ fn write_stored(pak: &PakReader, e: &Entry, path: &Path) -> Result<()> {
 	if crc != e.crc {
 		return Err(Error::Format(format!("CRC {crc:08x}, expected {:08x}", e.crc)));
 	}
-	let mut file = fs::File::create(path)?;
-	file.write_all(head)?;
-	file.write_all(tail)?;
+	write_output(path, approved, |file| {
+		file.write_all(head)?;
+		file.write_all(tail)
+	})?;
 	Ok(())
 }
 

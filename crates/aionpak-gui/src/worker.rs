@@ -72,6 +72,14 @@ impl Default for Latest {
 }
 
 impl Latest {
+	/// Coalesce pending snapshots but flush the most recent one before exit.
+	pub fn flushing() -> Self {
+		Self {
+			queue: Queue::default(),
+			slot: Default::default(),
+		}
+	}
+
 	pub fn submit(&self, work: impl FnOnce() + Send + 'static) {
 		let replaced = self.slot.lock().unwrap().replace(Box::new(work));
 		if replaced.is_none() {
@@ -123,6 +131,18 @@ mod tests {
 			rx.recv_timeout(timeout),
 			Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
 		));
+	}
+
+	#[test]
+	fn latest_snapshot_is_flushed_on_close() {
+		let queue = super::Latest::flushing();
+		let (tx, rx) = std::sync::mpsc::channel();
+		for n in 0..100 {
+			let tx = tx.clone();
+			queue.submit(move || tx.send(n).unwrap());
+		}
+		drop(queue);
+		assert_eq!(rx.try_iter().last(), Some(99));
 	}
 
 	#[test]

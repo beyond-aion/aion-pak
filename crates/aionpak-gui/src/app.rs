@@ -185,6 +185,11 @@ enum WorkspaceAction {
 	ExtractPaks,
 }
 
+enum ExtractDialog {
+	Replace(jobs::Overwrite),
+	Error(String),
+}
+
 struct Opening {
 	destination: folder::Destination,
 	reveal: Option<String>,
@@ -239,7 +244,7 @@ pub struct Shell {
 	/// pointer, so the app never hears of it (KDE) and would treat the pointer as still down, with no hover anywhere.
 	handed_drag: bool,
 	settings: Settings,
-	writes: crate::worker::Queue,
+	writes: crate::worker::Latest,
 	launcher: open::Launcher,
 	section: Section,
 	/// Resolved light/dark of the system, to notice when "System" should re-apply.
@@ -273,6 +278,7 @@ pub struct Shell {
 	detail_tab: DetailTab,
 	/// The job the user started: one at a time, shown in the status bar.
 	job: Option<Job>,
+	extract_dialog: Option<ExtractDialog>,
 	/// Background reading of the XML forms of the open archive. Separate from `job`, so starting real work
 	/// does not stop it and leave the FORM column half empty.
 	form_scan: Option<Job>,
@@ -313,7 +319,7 @@ impl Shell {
 			handed_drag: false,
 			extract_bar: forms::ExtractBar::new(settings.out.clone()),
 			settings,
-			writes: Default::default(),
+			writes: crate::worker::Latest::flushing(),
 			launcher: open::Launcher::new(ctx.clone()),
 			section: Section::Browse,
 			system_dark: ctx.theme() == egui::Theme::Dark,
@@ -339,6 +345,7 @@ impl Shell {
 			preview: Default::default(),
 			detail_tab: DetailTab::Preview,
 			job: None,
+			extract_dialog: None,
 			form_scan: None,
 			log: VecDeque::new(),
 			log_errors: 0,
@@ -510,7 +517,7 @@ impl Shell {
 		self.filter.clear();
 		self.folder_key.clear();
 		self.folder_names.clear();
-		self.items.clear();
+		self.items = Vec::new();
 		if self.settings.last_archive.take().is_some() {
 			self.save_settings();
 		}
@@ -555,7 +562,7 @@ impl Shell {
 	fn refilter(&mut self) {
 		let searching = self.searching();
 		let Some(archive) = &self.archive else {
-			self.items.clear();
+			self.items = Vec::new();
 			return;
 		};
 		self.items = if searching {
@@ -658,10 +665,11 @@ impl Shell {
 	}
 
 	fn start_job(&mut self, job: Job) {
+		self.extract_dialog = None;
 		if let Some(previous) = &self.job {
 			previous.progress.cancel();
 		}
-		self.job_problems.clear();
+		self.job_problems = Vec::new();
 		self.report_wrap = WrapCache::default();
 		self.job_lines_cleared = false;
 		self.log_push(LogLine {
@@ -829,6 +837,11 @@ impl Shell {
 		let mut events = Vec::new();
 		let mut problems = Vec::new();
 		if let Some(job) = &self.job && !job.finished {
+			if let Some(questions) = &job.questions
+				&& let Ok(question) = questions.try_recv()
+			{
+				self.extract_dialog = Some(ExtractDialog::Replace(question));
+			}
 			while let Ok(event) = job.events.try_recv() {
 				events.push(event);
 			}
@@ -845,6 +858,18 @@ impl Shell {
 				continue;
 			};
 			job.finish(result);
+			if job.kind == JobKind::Extract {
+				self.extract_dialog = if job.progress.cancelled() {
+					None
+				} else if job.failed {
+					Some(ExtractDialog::Error(job.summary.clone()))
+				} else if job.progress.error_count() != 0 {
+					let first = self.job_problems.iter().find(|p| p.error).map_or("", |p| p.text.as_str());
+					Some(ExtractDialog::Error(format!("{} errors. See the log for details.\n\n{}", job.progress.error_count(), first)))
+				} else {
+					None
+				};
+			}
 			let (summary, failed, kind) = (job.summary.clone(), job.failed, job.kind);
 			self.log_line(failed, if failed { format!("failed: {summary}") } else { summary });
 			match kind {
@@ -1763,6 +1788,58 @@ impl Shell {
 		expand(archive, keys.iter()).map(|index| archive.rows[index].name.clone()).collect()
 	}
 
+	fn show_extract_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
+		let Some(dialog) = &self.extract_dialog else { return };
+		let mut decision = None;
+		let response = egui::Modal::new(egui::Id::unique("extraction-dialog")).show(ctx, |ui| {
+			ui.set_width(460.0);
+			match dialog {
+				ExtractDialog::Replace(q) => {
+					let title = if q.count == 1 { "Replace 1 file?".to_owned() } else { format!("Replace {} files?", q.count) };
+					ui.heading(title);
+					ui.add_space(6.0);
+					ui.label("Files with the same names already exist in");
+					ui.add(Label::new(theme::mono(q.out.display().to_string())).wrap());
+					ui.add_space(8.0);
+					for path in &q.examples {
+						let name = path.display().to_string();
+						ui.add(Label::new(theme::mono(&name).color(pal.text_dim)).truncate()).on_hover_text(name);
+					}
+					if q.count > q.examples.len() {
+						ui.label(format!("… and {} more", q.count - q.examples.len()));
+					}
+					ui.add_space(8.0);
+					ui.label("Replace these files and keep all other files? Cancel stops the entire extraction before any files are written.");
+					ui.add_space(12.0);
+					ui.horizontal(|ui| {
+						if ui.button("Cancel").clicked() {
+							decision = Some(false);
+						}
+						if ui.add(theme::primary(pal, "Replace")).clicked() {
+							decision = Some(true);
+						}
+					});
+				}
+				ExtractDialog::Error(message) => {
+					ui.heading("Extraction problem");
+					ui.add_space(8.0);
+					ui.add(Label::new(message).wrap());
+					if ui.button("Close").clicked() {
+						decision = Some(false);
+					}
+				}
+			}
+		});
+		if response.should_close() {
+			decision = Some(false);
+		}
+		if let Some(replace) = decision
+			&& let Some(ExtractDialog::Replace(q)) = self.extract_dialog.take()
+		{
+			let _ = q.answer.send(replace);
+		}
+	}
+
 	/// The options of an extraction, asking for a destination if there is none yet.
 	fn extract_request(&mut self, filter: Option<HashSet<String>>) -> Option<jobs::ExtractRequest> {
 		if !self.extract_bar.ensure_out() {
@@ -1776,7 +1853,6 @@ impl Shell {
 		Some(jobs::ExtractRequest {
 			out,
 			decode: self.extract_bar.encoding(),
-			force: self.extract_bar.force,
 			filter,
 		})
 	}
@@ -2432,7 +2508,7 @@ impl Shell {
 			}
 		}
 		if clear {
-			self.log.clear();
+			self.log = VecDeque::new();
 			self.log_errors = 0;
 			self.log_wrap = WrapCache::default();
 			self.log_selected.clear();
@@ -2480,8 +2556,10 @@ impl eframe::App for Shell {
 
 		self.poll(ui.ctx());
 		self.save_volume(ui.ctx());
-		self.accept_drops(ui.ctx());
-		self.shortcuts(ui.ctx());
+		if self.extract_dialog.is_none() {
+			self.accept_drops(ui.ctx());
+			self.shortcuts(ui.ctx());
+		}
 
 		let spacing = ui.spacing().item_spacing.y;
 		ui.spacing_mut().item_spacing.y = 0.0;
@@ -2518,6 +2596,7 @@ impl eframe::App for Shell {
 				Section::About => self.about_ui(ui),
 			});
 
+		self.show_extract_dialog(ui.ctx(), &pal);
 		drop_overlay(ui);
 		self.handed_drag |= resize_handles(ui);
 		window_border(ui);

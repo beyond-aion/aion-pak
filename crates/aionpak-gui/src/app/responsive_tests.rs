@@ -278,3 +278,258 @@ fn font_preview_replaces_and_releases_the_sample() {
 	drop(ar);
 	fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn streamed_preview_matches_complete_decoding() {
+	use aionpak_commons::xml::{self, Encoding, crypt, text};
+	let header = "<?xml version='1.0' encoding='UTF-16'?>\n";
+	let body = format!(
+		"{header}{}🙂\n{}",
+		"a".repeat(32766 - header.len()),
+		"한\n".repeat(60000)
+	);
+	let utf16 = |be| {
+		std::iter::once(0xfeffu16)
+			.chain(body.encode_utf16())
+			.flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() })
+			.collect::<Vec<_>>()
+	};
+	let le = utf16(false);
+	let mut broken = le.clone();
+	broken.extend_from_slice(&0xd800u16.to_le_bytes());
+	let mut odd = le.clone();
+	odd.push(42);
+	let compiled = text::compile(format!("<root>{}</root>", "abc".repeat(50000)).as_bytes()).unwrap();
+	let mut split = vec![b'a'; browse::CHUNK - 1];
+	split.extend_from_slice("🙂".as_bytes());
+	split.resize(310000, b'b');
+	let mut page = split.clone();
+	page.push(0xfe);
+	let entries = [
+		("le.xml", le.clone()),
+		("be.xml", utf16(true)),
+		("broken.xml", broken),
+		("odd.xml", odd),
+		("cipher.htm", crypt::encrypt(&le, b"cipher")),
+		("wrong.xml", crypt::encrypt(&le, b"other")),
+		("compiled.xml", compiled),
+		("damaged.xml", vec![0x80; 300000]),
+		("split.xml", split),
+		("page.xml", page),
+		("bad.xml", le),
+	];
+	let path = fixture(
+		"stream",
+		&entries
+			.iter()
+			.map(|(name, data)| (*name, data.as_slice()))
+			.collect::<Vec<_>>(),
+	);
+	let ar = browse::load(&path).unwrap();
+	let ctx = egui::Context::default();
+	let mut pane = preview::Pane::default();
+	for (i, (name, data)) in entries.iter().enumerate() {
+		assert!(data.len() >= browse::STREAM_LIMIT as usize);
+		let deadline = Instant::now() + Duration::from_secs(8);
+		loop {
+			pane.update(&ctx, &ar, i, DetailTab::Metadata);
+			if !pane.pending() {
+				break;
+			}
+			assert!(Instant::now() < deadline);
+			std::thread::yield_now();
+		}
+		let result = pane.update(&ctx, &ar, i, DetailTab::Metadata).unwrap();
+		if *name == "bad.xml" {
+			assert!(matches!(&result.kind,preview::Kind::Message(m) if m.contains("CRC")));
+			continue;
+		}
+		let decoded = xml::decode(data, name, Encoding::Utf8)
+			.map(|d| d.text)
+			.unwrap_or_else(|_| data.clone());
+		let preview::Kind::Text { text, truncated, note } = &result.kind else {
+			panic!("{name}");
+		};
+		assert_eq!(result.hex, data[..512]);
+		assert_eq!(*truncated, decoded.len() > 96 * 1024);
+		assert_eq!(note, &format!("{} bytes", decoded.len()), "{name}");
+		assert!(
+			*text == String::from_utf8_lossy(&decoded[..decoded.len().min(96 * 1024)]),
+			"{name}"
+		);
+		let lines = decoded.iter().filter(|&&b| b == b'\n').count() + usize::from(!decoded.ends_with(b"\n"));
+		assert!(result.facts.contains(&("LINES", lines.to_string())));
+		if *name == "split.xml" || *name == "page.xml" {
+			let expected = if *name == "split.xml" {
+				"UTF-8"
+			} else {
+				"8-bit code page"
+			};
+			assert!(result.facts.contains(&("ENCODING", expected.into())));
+		}
+	}
+	drop(pane);
+	drop(ar);
+	fs::remove_file(path).unwrap();
+}
+
+fn extraction_done(job: &jobs::Job) -> Result<String, String> {
+	let JobEvent::Done(result) = job.events.recv_timeout(Duration::from_secs(10)).unwrap();
+	result
+}
+
+fn question(job: &jobs::Job) -> jobs::Overwrite {
+	job.questions
+		.as_ref()
+		.unwrap()
+		.recv_timeout(Duration::from_secs(5))
+		.unwrap()
+}
+
+#[test]
+fn replacement_is_limited_to_confirmed_paths_and_respects_selection() {
+	let path = fixture("merge", &[("dir/one", b"new"), ("two", b"2")]);
+	let ar = browse::load(&path).unwrap();
+	let out = path.with_extension("out");
+	fs::create_dir(&out).unwrap();
+	fs::create_dir(out.join("dir")).unwrap();
+	let one = out.join("dir/one");
+	let two = out.join("two");
+	let manifest = out.join(".aionpak");
+	fs::write(&one, "old").unwrap();
+	fs::write(&manifest, "old manifest").unwrap();
+	let start = |filter| {
+		jobs::extract_archive(
+			ar.reader.clone(),
+			"merge".into(),
+			jobs::ExtractRequest {
+				out: out.clone(),
+				decode: None,
+				filter,
+			},
+		)
+	};
+	for cancel in [false, true] {
+		let job = start(None);
+		let q = question(&job);
+		assert_eq!(q.count, 2);
+		assert!(q.examples.contains(&PathBuf::from(".aionpak")));
+		if cancel {
+			job.progress.cancel();
+		} else {
+			q.answer.send(false).unwrap();
+		}
+		assert_eq!(extraction_done(&job).unwrap(), "cancelled");
+		assert_eq!(fs::read(&one).unwrap(), b"old");
+		assert!(!two.exists());
+	}
+	let job = start(None);
+	let q = question(&job);
+	fs::write(&two, "late").unwrap();
+	q.answer.send(true).unwrap();
+	extraction_done(&job).unwrap();
+	assert_eq!(job.progress.error_count(), 1);
+	assert_eq!(fs::read(&two).unwrap(), b"late");
+	assert_eq!(fs::read(&one).unwrap(), b"new");
+	let before = fs::read(&manifest).unwrap();
+	assert_eq!(before, b"old manifest");
+	let link = out.join("linked");
+	fs::hard_link(&two, &link).unwrap();
+	let job = start(None);
+	question(&job).answer.send(true).unwrap();
+	extraction_done(&job).unwrap();
+	assert_eq!(job.progress.error_count(), 0);
+	assert_eq!(fs::read(&link).unwrap(), b"late");
+	assert_eq!(fs::read(&two).unwrap(), b"2");
+	assert_ne!(fs::read(&manifest).unwrap(), before);
+	let before = fs::read(&manifest).unwrap();
+	fs::remove_file(&one).unwrap();
+	let job = start(Some(HashSet::from(["dir/one".into()])));
+	extraction_done(&job).unwrap();
+	assert_eq!(job.progress.error_count(), 0);
+	assert_eq!(fs::read(&one).unwrap(), b"new");
+	assert_eq!(fs::read(&manifest).unwrap(), before);
+	fs::remove_file(&one).unwrap();
+	fs::create_dir(&one).unwrap();
+	assert!(extraction_done(&start(None)).is_err());
+	assert_eq!(fs::read(&two).unwrap(), b"2");
+	drop(ar);
+	fs::remove_file(path).unwrap();
+	fs::remove_dir_all(out).unwrap();
+}
+
+#[test]
+fn tree_confirms_once_before_the_first_batch_and_keeps_unrelated_files() {
+	let path = fixture("batch-merge", &[("one", b"new")]);
+	let root = path.with_extension("src");
+	let out = path.with_extension("out");
+	fs::create_dir(&root).unwrap();
+	for i in 0..66 {
+		fs::copy(&path, root.join(format!("{i:02}.pak"))).unwrap();
+	}
+	fs::create_dir(&out).unwrap();
+	let last = out.join("65.pak");
+	fs::create_dir(&last).unwrap();
+	fs::write(last.join("one"), "old").unwrap();
+	fs::write(last.join("other"), "keep").unwrap();
+	for replace in [false, true] {
+		let job = jobs::extract_folder(
+			root.clone(),
+			PathBuf::new(),
+			None,
+			jobs::ExtractRequest {
+				out: out.clone(),
+				decode: None,
+				filter: None,
+			},
+		);
+		let q = question(&job);
+		assert_eq!(q.count, 1);
+		assert_eq!(q.examples, [PathBuf::from("65.pak/one")]);
+		assert!(!out.join("00.pak").exists());
+		q.answer.send(replace).unwrap();
+		extraction_done(&job).unwrap();
+		assert_eq!(job.progress.error_count(), 0);
+		assert_eq!(job.files(), if replace { (66, 66) } else { (0, 0) });
+		assert_eq!(fs::read(last.join("other")).unwrap(), b"keep");
+		assert_eq!(
+			fs::read(last.join("one")).unwrap(),
+			if replace { b"new" } else { b"old" }
+		);
+	}
+	fs::remove_dir_all(root).unwrap();
+	fs::remove_dir_all(out).unwrap();
+	fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn escape_declines_replacement_and_closes_extraction_errors() {
+	let ctx = egui::Context::default();
+	let mut shell = Shell::new(&ctx, Settings::default(), None);
+	let (answer, replies) = std::sync::mpsc::channel();
+	shell.extract_dialog = Some(ExtractDialog::Replace(jobs::Overwrite {
+		out: PathBuf::from("output"),
+		count: 1,
+		examples: vec![PathBuf::from("one")],
+		answer,
+	}));
+	for _ in 0..2 {
+		for escape in [false, false, true] {
+			let mut input = egui::RawInput::default();
+			if escape {
+				input.events.push(egui::Event::Key {
+					key: egui::Key::Escape,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::NONE,
+				});
+			}
+			let mut output = ctx.run_ui(input, |ui| shell.show_extract_dialog(ui.ctx(), &theme::pal(ui.ctx())));
+			output.textures_delta.clear();
+			assert_eq!(shell.extract_dialog.is_none(), escape);
+		}
+		shell.extract_dialog = Some(ExtractDialog::Error("Destination is unavailable".into()));
+	}
+	assert!(!replies.try_recv().unwrap());
+}

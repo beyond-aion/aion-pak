@@ -1,10 +1,13 @@
 //! Background work: one job at a time, the same `Progress` the command line uses, and a way to stop it.
 
-use aionpak_commons::ops::{self, ExtractOptions, FlavorMode, PakOptions, XmlMode};
+mod extract;
+pub use extract::{ExtractRequest, Overwrite, extract_archive, extract_folder};
+
+use aionpak_commons::ops::{self, FlavorMode, PakOptions, XmlMode};
 use aionpak_commons::pak::{Codec, PakReader};
 use aionpak_commons::progress::Progress;
-use aionpak_commons::xml::{self, Encoding};
-use crate::browse::Stored;
+use aionpak_commons::xml;
+use crate::browse::{self, Stored};
 use aionpak_commons::{compare, optimize, tree, verify};
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -40,6 +43,7 @@ pub struct Job {
 	pub summary: String,
 	pub failed: bool,
 	pub events: Receiver<JobEvent>,
+	pub questions: Option<Receiver<Overwrite>>,
 	/// The folder the job works in, if any. Its problems name files under it, and the log shows those paths
 	/// relative to it, so the part that differs is not cut off.
 	pub base: Option<PathBuf>,
@@ -126,6 +130,7 @@ where
 		summary: String::new(),
 		failed: false,
 		events,
+		questions: None,
 		base,
 	}
 }
@@ -204,7 +209,7 @@ pub fn verify_archive(reader: Arc<PakReader>, label: String, deep: bool) -> Job 
 
 /// Large entries can be identified before the full CRC check. Plain text needs all bytes to distinguish UTF-8.
 fn early_form(reader: &PakReader, entry: &aionpak_commons::pak::Entry) -> Option<Stored> {
-	if entry.size < 256 * 1024 {
+	if entry.size < browse::STREAM_LIMIT {
 		return None;
 	}
 	let bytes = crate::browse::prefix(reader, entry, 256).ok()?;
@@ -212,6 +217,24 @@ fn early_form(reader: &PakReader, entry: &aionpak_commons::pak::Entry) -> Option
 		xml::Form::Text => None,
 		form => Some(Stored::from_form(form, &bytes)),
 	}
+}
+
+fn scan_large(reader: &PakReader, entry: &aionpak_commons::pak::Entry, progress: &Progress) -> Result<Stored, String> {
+	let mut form = xml::Form::Text;
+	let mut encoding = browse::TextEncoding::default();
+	browse::read_checked(reader, entry, browse::CHUNK, || progress.cancelled(), |bytes, first, _| {
+		if first {
+			form = xml::detect(bytes);
+		}
+		if form == xml::Form::Text {
+			encoding.push(bytes);
+		}
+	})?;
+	Ok(if form == xml::Form::Text && encoding.is_utf8() {
+		Stored::Utf8
+	} else {
+		Stored::from_form(form, &[])
+	})
 }
 
 pub fn scan_forms(
@@ -247,9 +270,19 @@ pub fn scan_forms(
 					return;
 				}
 				progress.set_current(name);
-				match reader.read_into(&all[*index], codec, buffer) {
-					Ok(()) => {
-						let stored = Stored::from_form(xml::detect(buffer), buffer);
+				let entry = &all[*index];
+				let result = if entry.size >= browse::STREAM_LIMIT {
+					scan_large(&reader, entry, &progress)
+				} else {
+					reader.read_into(entry, codec, buffer)
+						.map(|()| Stored::from_form(xml::detect(buffer), buffer))
+						.map_err(|e| e.to_string())
+				};
+				if progress.cancelled() {
+					return;
+				}
+				match result {
+					Ok(stored) => {
 						forms[*index].store(stored as u8, Relaxed);
 					}
 					Err(err) => {
@@ -261,69 +294,6 @@ pub fn scan_forms(
 			},
 		);
 		Ok(format!("{files} XML and HTML files read"))
-	})
-}
-
-/// The options of one extraction, shared by the archive and folder sides of the workspace.
-pub struct ExtractRequest {
-	pub out: PathBuf,
-	pub decode: Option<Encoding>,
-	pub force: bool,
-	/// Entry names to take; `None` takes everything that passes the archive's own filter.
-	pub filter: Option<std::collections::HashSet<String>>,
-}
-
-pub fn extract_archive(reader: Arc<PakReader>, label: String, request: ExtractRequest) -> Job {
-	let title = format!("extracting {label}");
-	spawn(JobKind::Extract, title, None, move |progress| {
-		let filter = request
-			.filter
-			.as_ref()
-			.map(|names| move |name: &str| names.contains(name));
-		let options = ExtractOptions {
-			decode: request.decode,
-			filter: filter.as_ref().map(|f| f as &ops::NameFilter),
-			force: request.force,
-		};
-		let (files, bytes) = ops::totals(&reader, options.filter);
-		progress.add_total(files, bytes);
-		progress.archives_total.store(1, Relaxed);
-		ops::extract(&reader, &label, &request.out, &options, &progress).map_err(|e| e.to_string())?;
-		progress.archives_done.store(1, Relaxed);
-		if progress.cancelled() {
-			return Ok("cancelled".to_owned());
-		}
-		Ok(format!("{files} files into {}", request.out.display()))
-	})
-}
-
-/// Extracts archives of a folder tree, each into `<name>.pak/` at its place relative to `root`: those in `paks`
-/// (relative to `root`), or with `None` every archive in `under` (relative to `root`) and below it.
-pub fn extract_folder(root: PathBuf, under: PathBuf, paks: Option<Vec<PathBuf>>, request: ExtractRequest) -> Job {
-	let title = format!("extracting {}", root.join(&under).display());
-	spawn(JobKind::Extract, title, Some(root.clone()), move |progress| {
-		let paks = match paks {
-			Some(paks) => paks,
-			None => tree::find_paks(&root.join(&under))
-				.map_err(|e| e.to_string())?
-				.into_iter()
-				.map(|pak| under.join(pak))
-				.collect(),
-		};
-		let filter = request
-			.filter
-			.as_ref()
-			.map(|names| move |name: &str| names.contains(name));
-		let options = ExtractOptions {
-			decode: request.decode,
-			filter: filter.as_ref().map(|f| f as &ops::NameFilter),
-			force: request.force,
-		};
-		tree::extract_paks(&root, &request.out, &paks, &options, &progress).map_err(|e| e.to_string())?;
-		if progress.cancelled() {
-			return Ok("cancelled".to_owned());
-		}
-		Ok(format!("{} archives into {}", paks.len(), request.out.display()))
 	})
 }
 

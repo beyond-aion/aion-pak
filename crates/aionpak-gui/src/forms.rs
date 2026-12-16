@@ -161,7 +161,6 @@ pub struct ExtractBar {
 	pub out: Option<PathBuf>,
 	pub decode: bool,
 	pub utf8: bool,
-	pub force: bool,
 }
 
 impl ExtractBar {
@@ -170,7 +169,6 @@ impl ExtractBar {
 			out,
 			decode: true,
 			utf8: false,
-			force: false,
 		}
 	}
 
@@ -213,8 +211,6 @@ impl ExtractBar {
 				ui.checkbox(&mut self.utf8, "as UTF-8")
 					.on_hover_text("Write that text as UTF-8 instead of UTF-16");
 			});
-			ui.checkbox(&mut self.force, "Overwrite")
-				.on_hover_text("Extract into a folder that already holds files, replacing the ones with the same name");
 		});
 	}
 }
