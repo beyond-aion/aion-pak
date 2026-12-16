@@ -1815,7 +1815,7 @@ impl Shell {
 						if ui.button("Cancel").clicked() {
 							decision = Some(false);
 						}
-						if ui.add(theme::primary(pal, "Replace")).clicked() {
+						if theme::add_primary(ui, true, theme::primary(pal, "Replace")).clicked() {
 							decision = Some(true);
 						}
 					});
