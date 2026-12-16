@@ -1,7 +1,7 @@
 //! Review destination conflicts before an extraction starts.
 use super::{ExtractDialog, Shell, kind_color};
 use crate::icons::{self, Kind};
-use crate::jobs::Overwrite;
+use crate::jobs::{Decision, Overwrite};
 use crate::theme::{self, Palette};
 use egui::{Align, Frame, Label, Layout, Margin, Sense, Stroke, Ui, Vec2};
 use std::path::Path;
@@ -22,9 +22,9 @@ impl Shell {
 					ExtractDialog::Replace(q) => {
 						let count = q.files.len();
 						let title = if count == 1 {
-							"Replace this file?".to_owned()
+							"This file already exists".to_owned()
 						} else {
-							format!("Replace {count} files?")
+							format!("{count} files already exist")
 						};
 						ui.horizontal(|ui| {
 							let (icon, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
@@ -47,15 +47,24 @@ impl Shell {
 						ui.push_id(self.job.as_ref().map(|job| job.started), |ui| conflicts(ui, pal, q));
 						ui.horizontal(|ui| {
 							ui.set_height(34.0);
-							ui.label(theme::note(pal, "Other files will stay unchanged."));
+							ui.label(theme::note(pal, "Skip keeps existing files."));
 							ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-								let size = Vec2::new(96.0, 34.0);
-								if theme::add_primary(ui, true, theme::primary(pal, "Replace").min_size(size)).clicked()
+								let size = Vec2::new(88.0, 34.0);
+								if theme::add_primary(ui, true, theme::primary(pal, "Replace").min_size(size))
+									.on_hover_text("Replace all listed files and extract the remaining files")
+									.clicked()
 								{
-									decision = Some(true);
+									decision = Some(Decision::Replace);
+								}
+								if ui
+									.add(theme::centered_button("Skip").min_size(size))
+									.on_hover_text("Keep all listed files and extract only missing files")
+									.clicked()
+								{
+									decision = Some(Decision::Skip);
 								}
 								if ui.add(theme::centered_button("Cancel").min_size(size)).clicked() {
-									decision = Some(false);
+									decision = Some(Decision::Cancel);
 								}
 							});
 						});
@@ -70,19 +79,23 @@ impl Shell {
 								.add(theme::centered_button("Close").min_size(Vec2::new(96.0, 34.0)))
 								.clicked()
 							{
-								decision = Some(false);
+								decision = Some(Decision::Cancel);
 							}
 						});
 					}
 				}
 			});
 		if response.should_close() {
-			decision = Some(false);
+			decision = Some(Decision::Cancel);
 		}
-		if let Some(replace) = decision
+		if let Some(choice) = decision
 			&& let Some(ExtractDialog::Replace(q)) = self.extract_dialog.take()
 		{
-			q.respond(replace);
+			if let Some(job) = &mut self.job {
+				job.resume();
+			}
+			q.respond(choice);
+			ctx.request_repaint();
 		}
 	}
 }

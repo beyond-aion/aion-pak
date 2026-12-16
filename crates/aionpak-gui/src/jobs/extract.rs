@@ -13,15 +13,22 @@ pub struct ExtractRequest {
 	pub filter: Option<HashSet<String>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+	Cancel,
+	Skip,
+	Replace,
+}
+
 pub struct Overwrite {
 	pub out: PathBuf,
 	pub files: Vec<PathBuf>,
-	pub answer: mpsc::Sender<(bool, Vec<PathBuf>)>,
+	pub answer: mpsc::Sender<(Decision, Vec<PathBuf>)>,
 }
 
 impl Overwrite {
-	pub fn respond(self, replace: bool) {
-		let _ = self.answer.send((replace, self.files));
+	pub fn respond(self, decision: Decision) {
+		let _ = self.answer.send((decision, self.files));
 	}
 }
 
@@ -64,20 +71,25 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 		let out = &request.out;
 		let mut check = Check::default();
 		progress.set_current("Checking destination…");
-		let result = match source {
+		let (summary, policy) = match source {
 			Source::Archive(reader, label) => {
 				check.archive(&reader, out, options.filter, &progress)?;
-				let Some(approved) = check.confirm(out, ask, &progress) else {
+				let Some(merge) = check.confirm(out, ask, &progress) else {
 					return Ok("cancelled".into());
 				};
-				let (files, bytes) = ops::totals(&reader, options.filter);
-				progress.add_total(files, bytes);
+				if !matches!(merge, ops::Merge::Skip(_)) {
+					let (files, bytes) = ops::totals(&reader, options.filter);
+					progress.add_total(files, bytes);
+				}
 				progress.archives_total.store(1, Relaxed);
 				progress.set_current(&label);
-				ops::extract_with(&reader, &label, out, &options, &progress, Some(&approved))
+				ops::extract_with(&reader, &label, out, &options, &progress, Some(&merge))
 					.map_err(|e| e.to_string())?;
 				progress.archives_done.store(1, Relaxed);
-				format!("{files} files into {}", out.display())
+				(
+					format!("{} files into {}", progress.files_total.load(Relaxed), out.display()),
+					merge,
+				)
 			}
 			Source::Folder { root, under, selected } => {
 				let paks = match selected {
@@ -102,21 +114,23 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 						}
 					}
 				}
-				let Some(approved) = check.confirm(out, ask, &progress) else {
+				let Some(merge) = check.confirm(out, ask, &progress) else {
 					return Ok("cancelled".into());
 				};
-				match tree::extract_paks_with(&root, out, &paks, &options, &progress, Some(&approved)) {
+				match tree::extract_paks_with(&root, out, &paks, &options, &progress, Some(&merge)) {
 					Ok(()) => {}
 					Err(aionpak_commons::Error::Cancelled) => return Ok("cancelled".into()),
 					Err(e) => return Err(e.to_string()),
 				}
-				format!("{} archives into {}", paks.len(), out.display())
+				(format!("{} archives into {}", paks.len(), out.display()), merge)
 			}
 		};
 		Ok(if progress.cancelled() {
 			"cancelled".into()
+		} else if let ops::Merge::Skip(skipped) = policy {
+			format!("{} skipped · {summary}", skipped.len())
 		} else {
-			result
+			summary
 		})
 	});
 	job.questions = Some(questions);
@@ -207,13 +221,13 @@ impl Check {
 		Ok(())
 	}
 
-	fn confirm(self, out: &Path, ask: mpsc::Sender<Overwrite>, progress: &Progress) -> Option<HashSet<PathBuf>> {
+	fn confirm(self, out: &Path, ask: mpsc::Sender<Overwrite>, progress: &Progress) -> Option<ops::Merge> {
 		if progress.cancelled() {
 			return None;
 		}
 		drop(self.directories);
 		if self.files.is_empty() {
-			return Some(HashSet::new());
+			return Some(ops::Merge::Replace(HashSet::new()));
 		}
 		let (answer, replies) = mpsc::channel();
 		// Transfer the paths to the dialog and back so large selections need no second copy.
@@ -229,9 +243,15 @@ impl Check {
 		ask.send(question).ok()?;
 		while !progress.cancelled() {
 			match replies.recv_timeout(std::time::Duration::from_millis(100)) {
-				Ok((true, files)) if !progress.cancelled() => {
-					let approved = files.into_iter().collect();
-					return (!progress.cancelled()).then_some(approved);
+				Ok((Decision::Cancel, _)) => break,
+				Ok((decision, files)) if !progress.cancelled() => {
+					let files = files.into_iter().collect();
+					let policy = if decision == Decision::Skip {
+						ops::Merge::Skip(files)
+					} else {
+						ops::Merge::Replace(files)
+					};
+					return (!progress.cancelled()).then_some(policy);
 				}
 				Err(mpsc::RecvTimeoutError::Timeout) => {}
 				_ => break,

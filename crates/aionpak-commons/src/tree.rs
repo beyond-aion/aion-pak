@@ -6,7 +6,6 @@ use crate::ops::{self, ExtractOptions, PakOptions};
 use crate::pak::PakReader;
 use crate::progress::Progress;
 use rayon::prelude::*;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -65,14 +64,14 @@ pub fn extract_paks_with(
 	paks: &[PathBuf],
 	opts: &ExtractOptions,
 	progress: &Progress,
-	approved: Option<&HashSet<PathBuf>>,
+	merge: Option<&ops::Merge>,
 ) -> Result<()> {
 	progress.archives_total.fetch_add(paks.len() as u64, Relaxed);
 	for batch in paks.chunks(64) {
 		if progress.cancelled() {
 			return Err(Error::Cancelled);
 		}
-		extract_batch(root, out, batch, opts, progress, approved)?;
+		extract_batch(root, out, batch, opts, progress, merge)?;
 	}
 	Ok(())
 }
@@ -83,19 +82,25 @@ fn extract_batch(
 	paks: &[PathBuf],
 	opts: &ExtractOptions,
 	progress: &Progress,
-	approved: Option<&HashSet<PathBuf>>,
+	merge: Option<&ops::Merge>,
 ) -> Result<()> {
 	let readers: Vec<_> = paks
 		.par_iter()
 		.filter_map(|rel| match PakReader::open(&root.join(rel)) {
 			Ok(r) => {
+				// Skip counts only the files left after checking their output paths.
+				if matches!(merge, Some(ops::Merge::Skip(_))) && opts.filter.is_none() {
+					return Some((rel, r));
+				}
 				let (files, bytes) = ops::totals(&r, opts.filter);
 				// A partial extraction leaves archives without a match alone, not even an empty folder.
 				if files == 0 && opts.filter.is_some() {
 					progress.archives_total.fetch_sub(1, Relaxed);
 					return None;
 				}
-				progress.add_total(files, bytes);
+				if !matches!(merge, Some(ops::Merge::Skip(_))) {
+					progress.add_total(files, bytes);
+				}
 				Some((rel, r))
 			}
 			Err(Error::NotArchive) => {
@@ -118,14 +123,14 @@ fn extract_batch(
 		progress.set_current(&label);
 		let target = out.join(rel);
 		// Folders named after an archive are ours: with --force an old extraction is replaced, not merged into.
-		if approved.is_none() && opts.force
+		if merge.is_none() && opts.force
 			&& target.is_dir()
 			&& let Err(e) = std::fs::remove_dir_all(&target)
 		{
 			progress.error(format!("{label}: {e}"));
 			return Ok(());
 		}
-		if let Err(e) = ops::extract_with(reader, &label, &target, opts, progress, approved) {
+		if let Err(e) = ops::extract_with(reader, &label, &target, opts, progress, merge) {
 			if matches!(e, Error::Cancelled) {
 				return Err(Error::Cancelled);
 			}

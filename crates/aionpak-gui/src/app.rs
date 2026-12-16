@@ -837,10 +837,11 @@ impl Shell {
 
 		let mut events = Vec::new();
 		let mut problems = Vec::new();
-		if let Some(job) = &self.job && !job.finished {
+		if let Some(job) = &mut self.job && !job.finished {
 			if let Some(questions) = &job.questions
 				&& let Ok(question) = questions.try_recv()
 			{
+				job.pause();
 				self.extract_dialog = Some(ExtractDialog::Replace(question));
 			}
 			while let Ok(event) = job.events.try_recv() {
@@ -943,7 +944,7 @@ impl Shell {
 	/// The mark in the title bar breathes while a job has run for more than a second: slow, one breath in 2.4 s,
 	/// fading in and out with the job. Quick jobs end before it starts, so it never flickers.
 	fn working_glow(&self, ctx: &egui::Context) -> f32 {
-		let running = self.job.as_ref().filter(|job| !job.finished);
+		let running = self.job.as_ref().filter(|job| !job.finished && !job.waiting());
 		let long = running.is_some_and(|job| job.started.elapsed() > Duration::from_secs(1));
 		let presence = ctx.animate_bool_with_time(egui::Id::unique("working-glow"), long, 0.5);
 		if presence == 0.0 {
@@ -951,10 +952,7 @@ impl Shell {
 		}
 		// The phase counts from the job's start, so each run begins dark and brightens; once the job is over the
 		// phase stops where it was and the glow fades with `presence`.
-		let t = self.job.as_ref().map_or(0.0, |job| {
-			let end = job.finished_at.unwrap_or_else(Instant::now);
-			end.duration_since(job.started).as_secs_f32() - 1.0
-		});
+		let t = self.job.as_ref().map_or(0.0, |job| job.duration() as f32 - 1.0);
 		let breath = 0.5 - 0.5 * (t * std::f32::consts::TAU / 2.4).cos();
 		ctx.request_repaint_after(Duration::from_millis(33));
 		presence * (0.25 + 0.75 * breath)
@@ -2550,7 +2548,8 @@ impl eframe::App for Shell {
 		self.handed_drag |= resize_handles(ui);
 		window_border(ui);
 
-		if !self.resolving.is_empty() || self.loading.is_some() || self.busy() || self.form_scan.is_some() {
+		let polling_job = self.job.as_ref().is_some_and(|job| !job.finished && !job.waiting());
+		if !self.resolving.is_empty() || self.loading.is_some() || polling_job || self.form_scan.is_some() {
 			ui.ctx().request_repaint_after(Duration::from_millis(60));
 		}
 		pointing_hand(ui.ctx());
@@ -4191,6 +4190,12 @@ fn status_dot(ui: &mut egui::Ui, color: Color32) {
 fn running_job(ui: &mut egui::Ui, job: &mut Job) {
 	let pal = theme::pal(ui.ctx());
 	ui.spacing_mut().item_spacing.x = 10.0;
+	if job.waiting() {
+		status_dot(ui, pal.warning);
+		ui.label(RichText::new("Waiting for confirmation").size(12.5).color(pal.text));
+		ui.add(Label::new(theme::mono(&job.title).color(pal.text_dim)).truncate());
+		return;
+	}
 	if ui.small_button("Cancel").clicked() {
 		job.progress.cancel();
 	}
@@ -4201,7 +4206,7 @@ fn running_job(ui: &mut egui::Ui, job: &mut Job) {
 		// instead of a frozen 0%.
 		busy_bar(ui, 180.0);
 		ui.add(Label::new(RichText::new(&job.title).size(12.5).color(pal.text)).truncate());
-		let phase = if current.is_empty() { "preparing…".to_owned() } else { format!("{current}…") };
+		let phase = if current.is_empty() { "preparing…".to_owned() } else { format!("{}…", current.trim_end_matches('…')) };
 		ui.label(theme::mono(phase).color(pal.text_dim));
 		return;
 	}
@@ -4232,9 +4237,11 @@ fn busy_bar(ui: &mut egui::Ui, width: f32) {
 	let pal = theme::pal(ui.ctx());
 	let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
 	ui.painter().rect_filled(rect, CornerRadius::same(3), pal.surface_hi);
-	let t = ui.input(|i| i.time) as f32;
+	// Background job polling is too infrequent for the moving segment.
+	ui.ctx().request_repaint();
+	let phase = ui.input(|i| (i.time * 0.8).fract()) as f32;
 	let segment = width * 0.3;
-	let x = rect.left() + ((t * 0.8).fract() * (width + segment)) - segment;
+	let x = rect.left() + phase * (width + segment) - segment;
 	let bar = Rect::from_min_max(egui::pos2(x.max(rect.left()), rect.top()), egui::pos2((x + segment).min(rect.right()), rect.bottom()));
 	if bar.width() > 0.5 {
 		ui.painter().rect_filled(bar, CornerRadius::same(3), pal.accent);

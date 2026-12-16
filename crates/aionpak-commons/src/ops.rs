@@ -47,28 +47,43 @@ pub fn extract(pak: &PakReader, label: &str, out: &Path, opts: &ExtractOptions, 
 	extract_with(pak, label, out, opts, progress, None)
 }
 
-/// With an approval set, merge into the destination and atomically refuse unapproved existing paths.
+/// Only the paths reviewed before extraction may be replaced or skipped.
+pub enum Merge {
+	Replace(HashSet<PathBuf>),
+	Skip(HashSet<PathBuf>),
+}
+
+/// Skip counts its remaining work here, once the destination paths are known.
+/// Other callers count entries up front so the batch can display its total size.
 pub fn extract_with(
 	pak: &PakReader,
 	label: &str,
 	out: &Path,
 	opts: &ExtractOptions,
 	progress: &Progress,
-	approved: Option<&HashSet<PathBuf>>,
+	merge: Option<&Merge>,
 ) -> Result<()> {
-	if approved.is_none() && !opts.force && !is_empty_dir(out) {
+	if merge.is_none() && !opts.force && !is_empty_dir(out) {
 		return Err(Error::Format(format!(
 			"{} is not empty; files left there from before would be packed with the rest (--force to extract anyway)",
 			out.display()
 		)));
 	}
-	let selected: Vec<_> = selected(pak, opts.filter).collect();
+	let skip = match merge {
+		Some(Merge::Skip(paths)) => Some(paths),
+		_ => None,
+	};
+	let mut selected: Vec<_> = selected(pak, opts.filter).collect();
+	let original_count = selected.len();
 	let mut paths = Vec::with_capacity(selected.len());
 	let mut dirs = BTreeSet::new();
 	dirs.insert(out.to_path_buf());
-	for e in &selected {
+	selected.retain(|e| {
 		match names::entry_path(out, &e.name) {
 			Ok(p) => {
+				if skip.is_some_and(|paths| paths.contains(&p)) {
+					return false;
+				}
 				if e.is_dir() {
 					dirs.insert(p.clone());
 				} else if let Some(parent) = p.parent() {
@@ -81,6 +96,10 @@ pub fn extract_with(
 				paths.push(None);
 			}
 		}
+		true
+	});
+	if skip.is_some() {
+		progress.add_total(selected.len() as u64, selected.iter().map(|e| e.size as u64).sum());
 	}
 	for d in &dirs {
 		fs::create_dir_all(d)?;
@@ -112,7 +131,7 @@ pub fn extract_with(
 				let name = names::to_text(&e.name);
 				let decode = opts.decode.filter(|_| xml::is_xml_name(&name));
 				if decode.is_none() && e.method == METHOD_STORE {
-					let written = write_stored(pak, e, path, approved);
+					let written = write_stored(pak, e, path, merge);
 					done(progress);
 					return match written {
 						Ok(()) => {
@@ -148,7 +167,7 @@ pub fn extract_with(
 						Err(err) => progress.warn(format!("{label}: {name}: left as is, {err}")),
 					}
 				}
-				let written = write_output(path, approved, |file| file.write_all(data));
+				let written = write_output(path, merge, |file| file.write_all(data));
 				done(progress);
 				match written {
 					Ok(()) => Some(entry),
@@ -162,10 +181,14 @@ pub fn extract_with(
 		.collect();
 
 	// A cancelled or failed merge must not replace the previous manifest with a partial one.
-	if approved.is_some() && (progress.cancelled() || results.iter().any(Option::is_none)) {
+	if merge.is_some() && (progress.cancelled() || results.len() != original_count || results.iter().any(Option::is_none)) {
 		return Ok(());
 	}
 	if opts.filter.is_none() {
+		let path = out.join(manifest::FILE_NAME);
+		if skip.is_some_and(|paths| paths.contains(&path)) {
+			return Ok(());
+		}
 		let entries = results.into_iter().flatten().collect();
 		let manifest = Manifest {
 			flavor: pak.flavor(),
@@ -173,20 +196,20 @@ pub fn extract_with(
 			entries,
 		};
 		let text = manifest.to_text();
-		write_output(&out.join(manifest::FILE_NAME), approved, |file| file.write_all(text.as_bytes()))?;
+		write_output(&path, merge, |file| file.write_all(text.as_bytes()))?;
 	}
 	Ok(())
 }
 
 fn write_output(
 	path: &Path,
-	approved: Option<&HashSet<PathBuf>>,
+	merge: Option<&Merge>,
 	write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-	let Some(paths) = approved else {
+	let Some(policy) = merge else {
 		return write(&mut fs::File::create(path)?);
 	};
-	if !paths.contains(path) {
+	if !matches!(policy, Merge::Replace(paths) if paths.contains(path)) {
 		let mut file = fs::File::create_new(path)?;
 		let result = write(&mut file);
 		if result.is_err() {
@@ -211,7 +234,7 @@ fn write_output(
 }
 
 /// Writes a stored entry straight from the archive, checking its CRC on the way.
-fn write_stored(pak: &PakReader, e: &Entry, path: &Path, approved: Option<&HashSet<PathBuf>>) -> Result<()> {
+fn write_stored(pak: &PakReader, e: &Entry, path: &Path, merge: Option<&Merge>) -> Result<()> {
 	let (head, tail) = pak.split(e)?;
 	let head = head.as_slice();
 	if head.len() + tail.len() != e.size as usize {
@@ -224,7 +247,7 @@ fn write_stored(pak: &PakReader, e: &Entry, path: &Path, approved: Option<&HashS
 	if crc != e.crc {
 		return Err(Error::Format(format!("CRC {crc:08x}, expected {:08x}", e.crc)));
 	}
-	write_output(path, approved, |file| {
+	write_output(path, merge, |file| {
 		file.write_all(head)?;
 		file.write_all(tail)
 	})?;

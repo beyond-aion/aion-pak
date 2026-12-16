@@ -1,4 +1,5 @@
 use super::*;
+use crate::jobs::Decision;
 use aionpak_commons::pak::{Codec, Flavor, PakWriter, WriteEntry};
 use std::fs;
 
@@ -416,7 +417,7 @@ fn replacement_is_limited_to_confirmed_paths_and_respects_selection() {
 		if cancel {
 			job.progress.cancel();
 		} else {
-			q.respond(false);
+			q.respond(Decision::Cancel);
 		}
 		assert_eq!(extraction_done(&job).unwrap(), "cancelled");
 		assert_eq!(fs::read(&one).unwrap(), b"old");
@@ -425,7 +426,7 @@ fn replacement_is_limited_to_confirmed_paths_and_respects_selection() {
 	let job = start(None);
 	let q = question(&job);
 	fs::write(&two, "late").unwrap();
-	q.respond(true);
+	q.respond(Decision::Replace);
 	extraction_done(&job).unwrap();
 	assert_eq!(job.progress.error_count(), 1);
 	assert_eq!(fs::read(&two).unwrap(), b"late");
@@ -435,7 +436,7 @@ fn replacement_is_limited_to_confirmed_paths_and_respects_selection() {
 	let link = out.join("linked");
 	fs::hard_link(&two, &link).unwrap();
 	let job = start(None);
-	question(&job).respond(true);
+	question(&job).respond(Decision::Replace);
 	extraction_done(&job).unwrap();
 	assert_eq!(job.progress.error_count(), 0);
 	assert_eq!(fs::read(&link).unwrap(), b"late");
@@ -455,6 +456,57 @@ fn replacement_is_limited_to_confirmed_paths_and_respects_selection() {
 	drop(ar);
 	fs::remove_file(path).unwrap();
 	fs::remove_dir_all(out).unwrap();
+}
+
+#[test]
+fn skip_ignores_conflicts_before_decoding_and_counts_only_new_entries() {
+	use std::sync::atomic::Ordering::Relaxed;
+	// Reading bad.xml would fail its CRC check.
+	let path = fixture("skip", &[("bad.xml", b"bad"), ("dir/one", b"new"), ("two", b"2")]);
+	let ar = browse::load(&path).unwrap();
+	let out = path.with_extension("out");
+	fs::create_dir(&out).unwrap();
+	let old = out.join("bad.xml");
+	let manifest = out.join(".aionpak");
+	fs::write(&old, "keep").unwrap();
+	let start = |filter| {
+		jobs::extract_archive(
+			ar.reader.clone(),
+			"skip".into(),
+			jobs::ExtractRequest {
+				out: out.clone(),
+				decode: Some(aionpak_commons::xml::Encoding::Utf8),
+				filter,
+			},
+		)
+	};
+	let job = start(Some(HashSet::from(["bad.xml".into(), "dir/one".into()])));
+	question(&job).respond(Decision::Skip);
+	extraction_done(&job).unwrap();
+	assert_eq!(job.progress.error_count(), 0);
+	assert_eq!(job.files(), (1, 1));
+	assert_eq!(job.progress.bytes_total.load(Relaxed), 3);
+	assert_eq!(job.progress.bytes_done.load(Relaxed), 3);
+	assert_eq!(fs::read(out.join("dir/one")).unwrap(), b"new");
+	assert!(!out.join("two").exists());
+	let job = start(None);
+	question(&job).respond(Decision::Skip);
+	assert!(extraction_done(&job).unwrap().contains("2 skipped"));
+	assert_eq!(job.files(), (1, 1));
+	assert_eq!(job.progress.error_count(), 0);
+	assert_eq!(fs::read(out.join("two")).unwrap(), b"2");
+	assert!(!manifest.exists());
+	fs::write(&manifest, "original").unwrap();
+	let job = start(None);
+	question(&job).respond(Decision::Skip);
+	assert!(extraction_done(&job).unwrap().contains("4 skipped"));
+	assert_eq!(job.files(), (0, 0));
+	assert_eq!(job.progress.error_count(), 0);
+	assert_eq!(fs::read(&old).unwrap(), b"keep");
+	assert_eq!(fs::read(&manifest).unwrap(), b"original");
+	drop(ar);
+	fs::remove_dir_all(out).unwrap();
+	fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -488,7 +540,7 @@ fn tree_confirms_once_before_the_first_batch_and_keeps_unrelated_files() {
 		let q = question(&job);
 		assert_eq!(q.files, [last.join("one")]);
 		assert!(!out.join("00.pak").exists());
-		q.respond(replace);
+		q.respond(if replace { Decision::Replace } else { Decision::Cancel });
 		extraction_done(&job).unwrap();
 		assert_eq!(job.progress.error_count(), 0);
 		assert_eq!(job.files(), if replace { (66, 66) } else { (0, 0) });
@@ -507,8 +559,25 @@ fn tree_confirms_once_before_the_first_batch_and_keeps_unrelated_files() {
 		})
 		.collect();
 	assert_eq!(q.files, expected);
-	q.respond(false);
+	q.respond(Decision::Cancel);
 	assert_eq!(extraction_done(&job).unwrap(), "cancelled");
+	// Skip a mix of existing files and manifests across the batch boundary.
+	fs::write(last.join("one"), "edited").unwrap();
+	fs::write(last.join(".aionpak"), "original").unwrap();
+	let first = out.join("00.pak");
+	fs::remove_file(first.join("one")).unwrap();
+	let second = out.join("01.pak");
+	fs::remove_dir_all(&second).unwrap();
+	let job = start();
+	question(&job).respond(Decision::Skip);
+	extraction_done(&job).unwrap();
+	assert_eq!(job.files(), (2, 2));
+	assert_eq!(job.progress.error_count(), 0);
+	assert_eq!(fs::read(first.join("one")).unwrap(), b"new");
+	assert!(second.join(".aionpak").is_file());
+	assert_eq!(fs::read(second.join("one")).unwrap(), b"new");
+	assert_eq!(fs::read(last.join("one")).unwrap(), b"edited");
+	assert_eq!(fs::read(last.join(".aionpak")).unwrap(), b"original");
 	fs::remove_dir_all(root).unwrap();
 	fs::remove_dir_all(out).unwrap();
 	fs::remove_file(path).unwrap();
@@ -542,5 +611,76 @@ fn escape_declines_replacement_and_closes_extraction_errors() {
 		}
 		shell.extract_dialog = Some(ExtractDialog::Error("Destination is unavailable".into()));
 	}
-	assert!(!replies.try_recv().unwrap().0);
+	assert_eq!(replies.try_recv().unwrap().0, Decision::Cancel);
+}
+
+#[test]
+fn confirmation_pauses_job_time_and_stops_busy_animation() {
+	let path = fixture("waiting", &[("one", b"new")]);
+	let ar = browse::load(&path).unwrap();
+	let out = path.with_extension("out");
+	fs::create_dir(&out).unwrap();
+	fs::write(out.join("one"), "keep").unwrap();
+	let ctx = egui::Context::default();
+	let mut shell = Shell::new(&ctx, Settings::default(), None);
+	let mut job = jobs::extract_archive(
+		ar.reader.clone(),
+		"waiting".into(),
+		jobs::ExtractRequest {
+			out: out.clone(),
+			decode: None,
+			filter: None,
+		},
+	);
+	let questions = job.questions.take();
+	shell.start_job(job);
+	let mut time = 0.0;
+	let mut frame = |shell: &mut Shell| {
+		time += 0.1;
+		let input = egui::RawInput {
+			time: Some(time),
+			..Default::default()
+		};
+		let mut output = ctx.run_ui(input, |ui| {
+			shell.poll(ui.ctx());
+			shell.status(ui);
+			shell.show_extract_dialog(ui.ctx(), &theme::pal(ui.ctx()));
+		});
+		output.textures_delta.clear();
+		output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+	};
+	for _ in 0..5 {
+		assert!(frame(&mut shell).is_zero());
+	}
+	shell.job.as_mut().unwrap().questions = questions;
+	let deadline = Instant::now() + Duration::from_secs(5);
+	while shell.extract_dialog.is_none() {
+		frame(&mut shell);
+		assert!(Instant::now() < deadline);
+	}
+	let elapsed = shell.job.as_ref().unwrap().duration();
+	// Let egui finish fading in the modal before inspecting its repaint schedule.
+	for _ in 0..12 {
+		frame(&mut shell);
+	}
+	assert!(!frame(&mut shell).is_zero());
+	assert_eq!(shell.job.as_ref().unwrap().duration(), elapsed);
+	let mut input = egui::RawInput::default();
+	input.events.push(egui::Event::Key {
+		key: egui::Key::Escape,
+		physical_key: None,
+		pressed: true,
+		repeat: false,
+		modifiers: egui::Modifiers::NONE,
+	});
+	let mut output = ctx.run_ui(input, |ui| shell.show_extract_dialog(ui.ctx(), &theme::pal(ui.ctx())));
+	output.textures_delta.clear();
+	let job = shell.job.as_ref().unwrap();
+	assert!(!job.waiting());
+	assert_eq!(extraction_done(job).unwrap(), "cancelled");
+	assert_eq!(fs::read(out.join("one")).unwrap(), b"keep");
+	drop(shell);
+	drop(ar);
+	fs::remove_dir_all(out).unwrap();
+	fs::remove_file(path).unwrap();
 }

@@ -1,7 +1,7 @@
 //! Background work: one job at a time, the same `Progress` the command line uses, and a way to stop it.
 
 mod extract;
-pub use extract::{ExtractRequest, Overwrite, extract_archive, extract_folder};
+pub use extract::{Decision, ExtractRequest, Overwrite, extract_archive, extract_folder};
 
 use aionpak_commons::ops::{self, FlavorMode, PakOptions, XmlMode};
 use aionpak_commons::pak::{Codec, PakReader};
@@ -38,6 +38,7 @@ pub struct Job {
 	pub title: String,
 	pub progress: Arc<Progress>,
 	pub started: Instant,
+	waiting_since: Option<Instant>,
 	pub finished: bool,
 	pub finished_at: Option<Instant>,
 	pub summary: String,
@@ -52,9 +53,24 @@ pub struct Job {
 impl Job {
 	/// Seconds the job has run, frozen when it finished, so the status bar stops counting.
 	pub fn duration(&self) -> f64 {
-		match self.finished_at {
+		match self.finished_at.or(self.waiting_since) {
 			Some(end) => end.duration_since(self.started).as_secs_f64(),
 			None => self.started.elapsed().as_secs_f64(),
+		}
+	}
+
+	pub fn pause(&mut self) {
+		self.waiting_since = Some(Instant::now());
+	}
+
+	pub fn waiting(&self) -> bool {
+		self.waiting_since.is_some()
+	}
+
+	pub fn resume(&mut self) {
+		if let Some(since) = self.waiting_since.take() {
+			// Time spent deciding is not extraction time and must not depress the rate or inflate ETA.
+			self.started += since.elapsed();
 		}
 	}
 
@@ -96,6 +112,7 @@ impl Job {
 	}
 
 	pub fn finish(&mut self, result: Result<String, String>) {
+		self.resume();
 		self.finished = true;
 		self.finished_at = Some(Instant::now());
 		match result {
@@ -125,6 +142,7 @@ where
 		title,
 		progress,
 		started: Instant::now(),
+		waiting_since: None,
 		finished: false,
 		finished_at: None,
 		summary: String::new(),
