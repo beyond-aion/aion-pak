@@ -63,7 +63,8 @@ struct Chunk {
 	id: u32,
 }
 
-pub fn parse(data: &[u8]) -> Result<Model, String> {
+#[cfg(test)]
+fn parse(data: &[u8]) -> Result<Model, String> {
 	parse_with_cancel(data, &|| false)
 }
 
