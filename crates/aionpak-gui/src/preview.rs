@@ -2,6 +2,8 @@
 
 use aionpak_commons::pak::{Codec, Entry, PakReader};
 use aionpak_commons::xml::{self, Encoding};
+mod document;
+
 use crate::app::DetailTab;
 use crate::audio::{self, Clip};
 use crate::browse::{self, Archive};
@@ -145,10 +147,16 @@ impl Pane {
 					}
 					return;
 				}
-				if tab == DetailTab::Preview
-					&& let Some(first) = text_prefix(&reader, entry, &name)
-				{
-					publish(first);
+				if entry.size >= browse::STREAM_LIMIT && xml::is_xml_name(&name) {
+					let result = document::preview(&reader, entry, &name, &cancelled, |p| {
+						if tab == DetailTab::Preview {
+							publish(p);
+						}
+					});
+					if !cancelled() {
+						publish(result.unwrap_or_else(Preview::message));
+					}
+					return;
 				}
 				if !cancelled() {
 					publish(load(&ctx, &reader, entry, &name, tab, &cancelled));
@@ -209,84 +217,17 @@ fn checked_hex(
 	cancelled: impl Fn() -> bool,
 	first: impl FnOnce(&[u8]),
 ) -> Result<Vec<u8>, String> {
-	use std::io::Read;
-
-	if entry.size as usize <= HEX_LIMIT {
-		return reader.read(entry, &mut Codec::new(0)).map_err(|e| e.to_string());
-	}
-	let (head, tail) = reader.split(entry).map_err(|e| e.to_string())?;
-	let mut raw = head.as_slice().chain(tail);
-	let mut decoder;
-	let stream: &mut dyn Read = if entry.method == aionpak_commons::pak::METHOD_DEFLATE {
-		decoder = flate2::bufread::DeflateDecoder::new(raw);
-		&mut decoder
-	} else {
-		&mut raw
-	};
-	let describe = |e| format!("{}: {e}", entry.name_lossy());
-	let mut stream = flate2::CrcReader::new(stream);
-	let mut hex = vec![0; HEX_LIMIT];
-	stream.read_exact(&mut hex).map_err(describe)?;
-	first(&hex);
-	let mut size = HEX_LIMIT as u64;
-	let mut buffer = [0; 64 * 1024];
-	while size <= u64::from(entry.size) {
-		if cancelled() {
-			return Err("Cancelled".into());
+	let mut hex = Vec::new();
+	let mut publish = Some(first);
+	browse::read_checked(reader, entry, HEX_LIMIT, cancelled, |bytes, initial, last| {
+		if initial {
+			hex.extend_from_slice(bytes);
+			if !last && let Some(send) = publish.take() {
+				send(&hex);
+			}
 		}
-		let n = stream.read(&mut buffer).map_err(describe)?;
-		if n == 0 {
-			break;
-		}
-		size += n as u64;
-	}
-	if size != u64::from(entry.size) {
-		return Err(format!(
-			"{}: read {size} bytes, expected {}",
-			entry.name_lossy(),
-			entry.size
-		));
-	}
-	let crc = stream.crc().sum();
-	if crc != entry.crc {
-		return Err(format!(
-			"{}: CRC {crc:08x}, expected {:08x}",
-			entry.name_lossy(),
-			entry.crc
-		));
-	}
+	})?;
 	Ok(hex)
-}
-
-/// Show the beginning while the worker verifies the CRC and counts lines. Compiled and encrypted
-/// documents need the complete input. Keep the final preview authoritative for malformed text too.
-fn text_prefix(reader: &PakReader, entry: &Entry, name: &str) -> Option<Preview> {
-	if entry.size < 1024 * 1024 || !xml::is_xml_name(name) {
-		return None;
-	}
-	let mut bytes = browse::prefix(reader, entry, TEXT_LIMIT * 2 + 512).ok()?;
-	if matches!(xml::detect(&bytes), xml::Form::Compiled | xml::Form::Encrypted) {
-		return None;
-	}
-	let hex = bytes[..HEX_LIMIT].to_vec();
-	let decoded = xml::decode(&bytes, name, Encoding::Utf8)
-		.or_else(|_| {
-			// The prefix may end in the middle of a surrogate pair.
-			bytes.truncate(bytes.len() - 2);
-			xml::decode(&bytes, name, Encoding::Utf8)
-		})
-		.ok()?;
-	let text = String::from_utf8_lossy(decoded.text.get(..TEXT_LIMIT)?).into_owned();
-	Some(Preview {
-		checking: true,
-		kind: Kind::Text {
-			text,
-			truncated: true,
-			note: "Checking file…".into(),
-		},
-		hex,
-		facts: Vec::new(),
-	})
 }
 
 fn load(

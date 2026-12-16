@@ -21,6 +21,110 @@ pub fn prefix(reader: &PakReader, entry: &aionpak_commons::pak::Entry, limit: us
 	Ok(bytes)
 }
 
+/// Verify the entire entry without keeping it in memory. Fixed chunk boundaries let consumers
+/// distinguish a split UTF-8 character from invalid input and publish a short prefix immediately.
+pub fn read_checked(
+	reader: &PakReader,
+	entry: &aionpak_commons::pak::Entry,
+	first_size: usize,
+	cancelled: impl Fn() -> bool,
+	mut visit: impl FnMut(&[u8], bool, bool),
+) -> Result<(), String> {
+	use std::io::Read;
+	let (head, tail) = reader.split(entry).map_err(|e| e.to_string())?;
+	let mut raw = head.as_slice().chain(tail);
+	let mut decoder;
+	let stream: &mut dyn Read = if entry.method == aionpak_commons::pak::METHOD_DEFLATE {
+		decoder = flate2::bufread::DeflateDecoder::new(raw);
+		&mut decoder
+	} else {
+		&mut raw
+	};
+	let describe = |e| format!("{}: {e}", entry.name_lossy());
+	let mut stream = flate2::CrcReader::new(stream);
+	let mut buffer = [0; CHUNK];
+	let mut left = entry.size as usize;
+	let mut first = true;
+	while left != 0 {
+		if cancelled() {
+			return Err("Cancelled".into());
+		}
+		let n = left.min(if first { first_size } else { CHUNK });
+		stream.read_exact(&mut buffer[..n]).map_err(describe)?;
+		left -= n;
+		visit(&buffer[..n], first, left == 0);
+		first = false;
+	}
+	if stream.read(&mut buffer[..1]).map_err(describe)? != 0 {
+		return Err(format!("{}: data exceeds the declared size", entry.name_lossy()));
+	}
+	let crc = stream.crc().sum();
+	if crc != entry.crc {
+		return Err(format!("{}: CRC {crc:08x}, expected {:08x}", entry.name_lossy(), entry.crc));
+	}
+	Ok(())
+}
+
+pub const CHUNK: usize = 64 * 1024;
+pub const STREAM_LIMIT: u32 = 256 * 1024;
+
+/// At most three bytes can be left over at a UTF-8 chunk boundary.
+#[derive(Default)]
+pub struct TextEncoding {
+	tail: [u8; 4],
+	len: usize,
+	invalid: bool,
+	non_ascii: bool,
+}
+
+impl TextEncoding {
+	pub fn push(&mut self, mut bytes: &[u8]) {
+		if self.invalid {
+			return;
+		}
+		while self.len > 0 && !bytes.is_empty() {
+			self.tail[self.len] = bytes[0];
+			bytes = &bytes[1..];
+			self.len += 1;
+			match std::str::from_utf8(&self.tail[..self.len]) {
+				Ok(_) => self.len = 0,
+				Err(e) if e.error_len().is_none() => {}
+				Err(_) => {
+					self.invalid = true;
+					return;
+				}
+			}
+		}
+		if bytes.is_ascii() {
+			return;
+		}
+		self.non_ascii = true;
+		if let Err(err) = std::str::from_utf8(bytes) {
+			if err.error_len().is_some() {
+				self.invalid = true;
+			} else {
+				let tail = &bytes[err.valid_up_to()..];
+				self.tail[..tail.len()].copy_from_slice(tail);
+				self.len = tail.len();
+			}
+		}
+	}
+
+	pub fn is_utf8(&self) -> bool {
+		self.non_ascii && !self.invalid && self.len == 0
+	}
+
+	pub fn label(&self) -> &'static str {
+		if self.invalid || self.len != 0 {
+			"8-bit code page"
+		} else if self.non_ascii {
+			"UTF-8"
+		} else {
+			"ASCII"
+		}
+	}
+}
+
 pub struct Archive {
 	pub path: PathBuf,
 	pub reader: Arc<PakReader>,

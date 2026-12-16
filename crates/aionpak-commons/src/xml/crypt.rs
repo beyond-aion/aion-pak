@@ -38,16 +38,25 @@ pub fn stem(file_name: &str) -> &[u8] {
 	stem.as_bytes()
 }
 
-/// Returns `None` when the check byte does not match the name, which the client rejects as well.
+/// Validate the file name against the header once, then decrypt consecutive blocks.
+pub struct Decryptor(Stream);
+
+impl Decryptor {
+	pub fn new(header: &[u8], stem: &[u8]) -> Option<Self> {
+		let s = Stream::new(stem);
+		(header.len() >= 2 && header[0] == MAGIC && s.key ^ header[1] == MAGIC).then_some(Self(s))
+	}
+
+	pub fn apply(&mut self, bytes: &mut [u8]) {
+		for b in bytes {
+			*b ^= self.0.next();
+		}
+	}
+}
+
 pub fn decrypt(data: &[u8], stem: &[u8]) -> Option<Vec<u8>> {
-	if data.len() < 2 || data[0] != MAGIC {
-		return None;
-	}
-	let mut s = Stream::new(stem);
-	if s.key ^ data[1] != MAGIC {
-		return None;
-	}
-	Some(data[2..].iter().map(|&b| b ^ s.next()).collect())
+	let mut cipher = Decryptor::new(data, stem)?;
+	Some(data[2..].iter().map(|&b| b ^ cipher.0.next()).collect())
 }
 
 pub fn encrypt(plain: &[u8], stem: &[u8]) -> Vec<u8> {

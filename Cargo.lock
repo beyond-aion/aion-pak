@@ -81,6 +81,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "encoding_rs",
  "flate2",
  "image",
  "lewton",

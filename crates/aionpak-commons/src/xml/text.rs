@@ -11,6 +11,10 @@ const NL: &str = "\r\n";
 
 /// Where the text goes: UTF-8 into a `String`, or UTF-16LE bytes.
 pub trait Out {
+	fn cancelled(&self) -> bool {
+		false
+	}
+
 	fn push(&mut self, c: char);
 	fn push_str(&mut self, s: &str);
 }
@@ -55,6 +59,9 @@ pub fn write(compiled: &[u8], encoding: &str, out: &mut impl Out) -> Result<()> 
 }
 
 fn write_node(r: &mut Reader, depth: usize, indent: bool, out: &mut impl Out) -> Result<()> {
+	if out.cancelled() {
+		return Err(crate::Error::Cancelled);
+	}
 	if depth > MAX_DEPTH {
 		return xml_err("tree too deep");
 	}

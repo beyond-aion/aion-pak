@@ -26,6 +26,7 @@ eframe = { version = "0.38.0", default-features = false, features = [
 ] }
 egui = { version = "0.38.0", default-features = false }
 egui_extras = "0.38.0"
+encoding_rs = "0.8.44"
 flate2 = "1.1.11"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "dds", "jpeg", "png", "tga"] }
 rayon = "1.12.0"

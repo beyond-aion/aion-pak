@@ -262,44 +262,104 @@ pub fn client_text(data: &[u8]) -> Result<(Vec<u8>, bool)> {
 
 const UTF8_NAME: &str = "UTF-8";
 
-pub struct Decoded {
+/// Reuse the conversion buffer, including its spare capacity for an absent declaration.
+pub fn set_utf8_declaration(s: &mut String) {
+	if s.starts_with('\u{feff}') {
+		s.remove(0);
+	}
+	if let Some((lead, decl, _)) = split_decl(s) {
+		let start = lead.len();
+		let end = start + decl.len();
+		if let Some((a, b)) = encoding_value(decl) {
+			s.replace_range(start + a..start + b, UTF8_NAME);
+		} else {
+			s.insert_str(end, " encoding=\"UTF-8\"");
+		}
+	} else {
+		s.insert_str(0, &format!("{ADDED_DECL_HEAD}{UTF8_NAME}{ADDED_DECL_TAIL}"));
+	}
+}
+
+pub struct Decoded<T = Vec<u8>> {
 	pub form: Form,
-	pub text: Vec<u8>,
+	pub text: T,
 	/// Set when UTF-16 text was turned into UTF-8; `restore` turns it back.
 	pub utf8: Option<Utf8Origin>,
 }
 
+/// The one-shot decoder reserves three bytes per code unit. Sample the start of large
+/// documents so mostly ASCII XML can usually be converted in a single smaller allocation.
+fn decoded_utf16(body: &[u8], big_endian: bool) -> Result<String> {
+	use encoding_rs::{DecoderResult, UTF_16BE, UTF_16LE};
+	const SAMPLE: usize = 128 * 1024;
+	let enc = if big_endian { UTF_16BE } else { UTF_16LE };
+	let mut decoder = enc.new_decoder_without_bom_handling();
+	let max = decoder.max_utf8_buffer_length_without_replacement(body.len()).unwrap();
+	let mut output = String::with_capacity(max.min(SAMPLE * 3 / 2 + 8));
+	let mut input = body;
+	if body.len() > SAMPLE {
+		let (result, read) = decoder.decode_to_string_without_replacement(&body[..SAMPLE], &mut output, false);
+		if result != DecoderResult::InputEmpty {
+			return xml_err("invalid UTF-16");
+		}
+		input = &body[read..];
+		let estimate = (output.len() as u64 * body.len() as u64 / SAMPLE as u64) as usize + body.len() / 16;
+		output.reserve_exact(estimate.min(max).saturating_sub(output.len()));
+	}
+	loop {
+		let (result, read) = decoder.decode_to_string_without_replacement(input, &mut output, true);
+		match result {
+			DecoderResult::InputEmpty => return Ok(output),
+			DecoderResult::Malformed(_, _) => return xml_err("invalid UTF-16"),
+			DecoderResult::OutputFull => {
+				input = &input[read..];
+				output.reserve_exact(decoder.max_utf8_buffer_length_without_replacement(input.len()).unwrap());
+			}
+		}
+	}
+}
+
 /// Turns any client form into readable text. 8-bit text is passed through unchanged.
 pub fn decode(data: &[u8], file_name: &str, encoding: Encoding) -> Result<Decoded> {
+	let d = decode_view(data, file_name, encoding)?;
+	Ok(Decoded {
+		form: d.form,
+		text: d.text.into_owned(),
+		utf8: d.utf8,
+	})
+}
+
+/// Extraction can write unchanged bytes directly from the verified decompression buffer.
+pub(crate) fn decode_view<'a>(data: &'a [u8], file_name: &str, encoding: Encoding) -> Result<Decoded<Cow<'a, [u8]>>> {
 	let form = detect(data);
 	let plain = match form {
 		Form::Compiled => {
 			return Ok(Decoded {
 				form,
-				text: render(data, encoding)?,
+				text: Cow::Owned(render(data, encoding)?),
 				utf8: None,
 			});
 		}
 		Form::Encrypted => match crypt::decrypt(data, crypt::stem(file_name)) {
-			Some(p) => p,
+			Some(p) => Cow::Owned(p),
 			None => return xml_err("encrypted with a key for another file name"),
 		},
-		Form::Utf16 | Form::Text => data.to_vec(),
+		Form::Utf16 | Form::Text => Cow::Borrowed(data),
 	};
 	// UTF-16 with a stray last byte stays as it is: UTF-8 could not carry that byte back.
 	if encoding == Encoding::Utf8
 		&& plain.len() % 2 == 0
 		&& let Some(big_endian) = utf16_bom(&plain)
 	{
-		let s = as_text(&plain)?;
+		let mut s = decoded_utf16(&plain[2..], big_endian)?;
 		let origin = Utf8Origin {
 			big_endian,
 			declared: declared(&s),
 		};
-		let text = set_declared_encoding(&s, UTF8_NAME).into_bytes();
+		set_utf8_declaration(&mut s);
 		return Ok(Decoded {
 			form,
-			text,
+			text: Cow::Owned(s.into_bytes()),
 			utf8: Some(origin),
 		});
 	}
@@ -403,6 +463,32 @@ pub fn encode(data: &[u8], form: Form, file_name: &str) -> Result<Encoded> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn sampled_utf16_handles_split_surrogates_and_language_changes() {
+		for be in [true, false] {
+			let source = format!("{}🙂{}", "a".repeat(65535), "あ文".repeat(140000));
+			let mut bytes = utf16_bytes(&source, be);
+			assert_eq!(decoded_utf16(&bytes[2..], be).unwrap(), source);
+			bytes.extend_from_slice(&if be { 0xd800u16.to_be_bytes() } else { 0xd800u16.to_le_bytes() });
+			assert!(decoded_utf16(&bytes[2..], be).is_err());
+		}
+	}
+
+	#[test]
+	fn in_place_declaration_matches_full_conversion() {
+		for original in [
+			"<root/>",
+			"\u{feff} \n<?xml version=\"1.0\"?><r/>",
+			"<?xml encoding='UTF-16' standalone='yes'?><a/>",
+			"\t<?xml version=\"1.0\" encoding = \"x\"?>\n<a/>",
+			"<?xml encoding='unfinished",
+		] {
+			let mut converted = original.to_owned();
+			set_utf8_declaration(&mut converted);
+			assert_eq!(converted, set_declared_encoding(original, UTF8_NAME));
+		}
+	}
 
 	#[test]
 	fn declaration() {
