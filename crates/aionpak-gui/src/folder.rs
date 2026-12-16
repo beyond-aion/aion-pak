@@ -410,8 +410,9 @@ impl FolderView {
 				scroll_here = Some(row);
 			}
 		}
+		let spacing = ui.spacing().item_spacing.y;
+		ui.spacing_mut().item_spacing.y = 0.0;
 		scroll.show_rows(ui, height, shown.len() + offset, |ui, range| {
-			ui.spacing_mut().item_spacing.y = 0.0;
 			for visual in range {
 				if has_parent && visual == 0 {
 					let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
@@ -503,6 +504,7 @@ impl FolderView {
 				}
 			}
 		});
+		ui.spacing_mut().item_spacing.y = spacing;
 		if let Some(pick) = pick {
 			action = pick;
 		}
