@@ -381,39 +381,64 @@ impl FolderView {
 		}
 		let shown = self.shown();
 		let mut pick = None;
+		let height = theme::density(ui.ctx()).row_height();
+		let has_parent = !self.dir.as_os_str().is_empty();
+		let offset = usize::from(has_parent);
 		let scroll_to_cursor = std::mem::take(&mut self.scroll_to_cursor);
-		egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-			ui.spacing_mut().item_spacing.y = 0.0;
-			if !self.dir.as_os_str().is_empty() {
-				let height = theme::density(ui.ctx()).row_height();
-				let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
-				if response.hovered() {
-					ui.painter().rect_filled(rect, egui::CornerRadius::same(4), pal.surface_hi);
-					ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-				}
-				let icon_rect = egui::Rect::from_min_size(rect.left_center() + Vec2::new(8.0, -7.0), Vec2::splat(14.0));
-				icons::file_icon(&mut ui.new_child(egui::UiBuilder::new().max_rect(icon_rect)), icons::Kind::Folder, pal.text_dim);
-				ui.painter().text(
-					rect.left_center() + Vec2::new(30.0, 0.0),
-					egui::Align2::LEFT_CENTER,
-					"..",
-					egui::FontId::new(13.5, egui::FontFamily::Proportional),
-					pal.text_dim,
-				);
-				if response.on_hover_text("Up one folder (Backspace)").clicked() {
-					action = FolderAction::Enter(self.dir.parent().map(PathBuf::from).unwrap_or_default());
-				}
+		let target = scroll_to_cursor
+			.then(|| {
+				let cursor = self.cursor.as_ref()?;
+				let at = shown.iter().position(|&index| self.rows[index].path == *cursor)?;
+				Some(at + offset)
+			})
+			.flatten();
+		let scroll_id = ui.make_persistent_id("folder-scroll");
+		let viewport = ui.available_height();
+		let current = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(0.0, |state| state.clamped_offset().y);
+		let mut scroll = egui::ScrollArea::vertical()
+			.id_salt("folder-scroll")
+			.auto_shrink([false, false]);
+		let mut scroll_here = None;
+		if let Some(row) = target {
+			let top = row as f32 * height;
+			let bottom = top + height;
+			if top < current {
+				scroll = scroll.vertical_scroll_offset(top);
+			} else if bottom > current + viewport {
+				scroll = scroll.vertical_scroll_offset((bottom - viewport).max(0.0));
+			} else {
+				scroll_here = Some(row);
 			}
-			for index in &shown {
-				let row = &self.rows[*index];
-				let height = theme::density(ui.ctx()).row_height();
+		}
+		scroll.show_rows(ui, height, shown.len() + offset, |ui, range| {
+			ui.spacing_mut().item_spacing.y = 0.0;
+			for visual in range {
+				if has_parent && visual == 0 {
+					let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+					if response.hovered() {
+						ui.painter().rect_filled(rect, egui::CornerRadius::same(4), pal.surface_hi);
+						ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+					}
+					let icon_rect = egui::Rect::from_min_size(rect.left_center() + Vec2::new(8.0, -7.0), Vec2::splat(14.0));
+					icons::file_icon(&mut ui.new_child(egui::UiBuilder::new().max_rect(icon_rect)), icons::Kind::Folder, pal.text_dim);
+					ui.painter().text(
+						rect.left_center() + Vec2::new(30.0, 0.0),
+						egui::Align2::LEFT_CENTER,
+						"..",
+						egui::FontId::new(13.5, egui::FontFamily::Proportional),
+						pal.text_dim,
+					);
+					if response.on_hover_text("Up one folder (Backspace)").clicked() {
+						action = FolderAction::Enter(self.dir.parent().map(PathBuf::from).unwrap_or_default());
+					}
+					continue;
+				}
+				let index = shown[visual - offset];
+				let row = &self.rows[index];
 				let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
 				let at_cursor = self.cursor.as_ref() == Some(&row.path);
-				if at_cursor && scroll_to_cursor {
+				if at_cursor && scroll_here == Some(visual) {
 					response.scroll_to_me(None);
-				}
-				if !ui.is_rect_visible(rect) {
-					continue;
 				}
 				let selected = self.selection.contains(&row.path) || (at_cursor && row.is_dir);
 				if selected {

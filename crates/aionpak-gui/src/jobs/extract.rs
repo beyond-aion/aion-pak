@@ -2,6 +2,7 @@
 
 use super::{Job, JobKind, spawn};
 use aionpak_commons::{manifest, names, ops, pak::PakReader, progress::Progress, tree, xml::Encoding};
+use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -101,18 +102,36 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 						.collect(),
 				};
 				if check.directory(out)? {
-					for rel in &paks {
-						if progress.cancelled() {
-							return Ok("cancelled".into());
-						}
-						let target = out.join(rel);
-						if check.directory(&target)? {
-							// Invalid archives are reported by the normal batch reader. Unseen files remain protected.
-							if let Ok(reader) = PakReader::open(&root.join(rel)) {
-								check.archive(&reader, &target, options.filter, &progress)?;
+					let results: Vec<Result<Check, String>> = paks
+						.par_iter()
+						.map(|rel| {
+							if progress.cancelled() {
+								return Ok(Check::default());
 							}
-						}
+							let mut check = Check {
+								directories: std::collections::HashMap::from([(out.clone(), true)]),
+								..Default::default()
+							};
+							let target = out.join(rel);
+							if check.directory(&target)? {
+								// Invalid archives are reported by the normal batch reader. Unseen files remain protected.
+								if let Ok(reader) = PakReader::open(&root.join(rel)) {
+									check.archive(&reader, &target, options.filter, &progress)?;
+								}
+							}
+							Ok(check)
+						})
+						.collect();
+					let mut merged = Check::default();
+					for result in results {
+						let found = result?;
+						merged.files.extend(found.files);
+						merged.directories.extend(found.directories);
 					}
+					if progress.cancelled() {
+						return Ok("cancelled".into());
+					}
+					check = merged;
 				}
 				let Some(merge) = check.confirm(out, ask, &progress) else {
 					return Ok("cancelled".into());

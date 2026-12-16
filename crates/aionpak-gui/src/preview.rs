@@ -15,6 +15,9 @@ const TEXT_LIMIT: usize = 96 * 1024;
 const HEX_LIMIT: usize = 512;
 const SAMPLE_FONT: &str = "preview-font";
 const IMAGE_SIDE: usize = 1024;
+const META_PREFIX: usize = 64 * 1024;
+const OGG_HEAD: usize = 256 * 1024;
+const OGG_TAIL: usize = 64 * 1024;
 /// Enlarged icons keep their pixels crisp; reduced pictures are smoothed.
 const PREVIEW_TEXTURE: TextureOptions = TextureOptions {
 	magnification: egui::TextureFilter::Nearest,
@@ -244,9 +247,20 @@ fn load(
 			"Model too large to preview (128 MiB limit). Extract it to view it separately.".into(),
 		);
 	}
-	let data = match reader.read(entry, &mut Codec::new(0)) {
-		Ok(data) => data,
-		Err(err) => return Preview::message(err.to_string()),
+	let large = entry.size >= browse::STREAM_LIMIT;
+	if tab == DetailTab::Metadata && large && let Some(preview) = metadata_preview(reader, entry, name, cancelled) {
+		return preview;
+	}
+	let data = if large {
+		match browse::read_cancellable(reader, entry, cancelled) {
+			Ok(data) => data,
+			Err(err) => return Preview::message(err),
+		}
+	} else {
+		match reader.read(entry, &mut Codec::new(0)) {
+			Ok(data) => data,
+			Err(err) => return Preview::message(err.to_string()),
+		}
 	};
 	if cancelled() {
 		return Preview::message("Cancelled".into());
@@ -288,28 +302,39 @@ fn load(
 	}
 	let kind = match detected {
 		Detected::Image => {
-			let (pixels, note) = if let Some((pixels, width, height)) = decode_dds(&data) {
-				(
-					scaled(&pixels, width, height, IMAGE_SIDE),
-					format!("{width}×{height} · uncompressed"),
-				)
-			} else {
-				match image::load_from_memory(&data) {
-					Ok(picture) => {
-						let (width, height) = (picture.width() as usize, picture.height() as usize);
-						let rgba = picture.to_rgba8();
-						(
-							scaled(rgba.as_raw(), width, height, IMAGE_SIDE),
-							format!("{width}×{height}"),
-						)
+			let (pixels, note) = match decode_dds(&data, cancelled) {
+				Err(err) => return Preview::message(err),
+				Ok(Some((pixels, width, height))) => {
+					let pixels = scaled(&pixels, width, height, IMAGE_SIDE);
+					if cancelled() {
+						return Preview::message("Cancelled".into());
 					}
-					Err(err) => {
-						return Preview {
-							checking: false,
-							kind: Kind::Message(format!("cannot decode the image: {err}")),
-							hex,
-							facts,
-						};
+					(pixels, format!("{width}×{height} · uncompressed"))
+				}
+				Ok(None) => {
+					if cancelled() {
+						return Preview::message("Cancelled".into());
+					}
+					match image::load_from_memory(&data) {
+						Ok(picture) => {
+							let (width, height) = (picture.width() as usize, picture.height() as usize);
+							let rgba = picture.to_rgba8();
+							if cancelled() {
+								return Preview::message("Cancelled".into());
+							}
+							(
+								scaled(rgba.as_raw(), width, height, IMAGE_SIDE),
+								format!("{width}×{height}"),
+							)
+						}
+						Err(err) => {
+							return Preview {
+								checking: false,
+								kind: Kind::Message(format!("cannot decode the image: {err}")),
+								hex,
+								facts,
+							};
+						}
 					}
 				}
 			};
@@ -334,7 +359,7 @@ fn load(
 			}
 			Err(err) => Kind::Message(format!("cannot play this sound: {err}")),
 		},
-		Detected::Model => match model::parse(&data) {
+		Detected::Model => match model::parse_with_cancel(&data, cancelled) {
 			Ok(model) => {
 				facts.push(("MESHES", model.meshes.to_string()));
 				Kind::Model(Arc::new(model))
@@ -342,6 +367,9 @@ fn load(
 			Err(err) => Kind::Message(format!("cannot show this model: {err}")),
 		},
 		Detected::Text => {
+			if cancelled() {
+				return Preview::message("Cancelled".into());
+			}
 			let decoded = if xml::is_xml_name(name) {
 				xml::decode(&data, name, Encoding::Utf8)
 					.map(|decoded| decoded.text)
@@ -369,6 +397,74 @@ fn load(
 		hex,
 		facts,
 	}
+}
+
+/// Details for a large non-XML entry from its prefix (or a rolling tail for Ogg duration) without
+/// decoding the whole entry; `None` falls back to the complete preview path.
+fn metadata_preview(
+	reader: &PakReader,
+	entry: &Entry,
+	name: &str,
+	cancelled: &dyn Fn() -> bool,
+) -> Option<Preview> {
+	let prefix = browse::prefix(reader, entry, META_PREFIX).ok()?;
+	let detected = detected(name, &prefix);
+	let hex = prefix[..prefix.len().min(HEX_LIMIT)].to_vec();
+	let mut facts = facts(name, &prefix, detected);
+	match detected {
+		Detected::Sound => {
+			let (rate, channels, seconds, more) = if prefix.starts_with(b"OggS") {
+				match ogg_metadata(reader, entry, cancelled) {
+					Ok(Some((rate, channels, seconds))) => (rate, channels, seconds, false),
+					Ok(None) => return None,
+					Err(err) => return Some(Preview::message(err)),
+				}
+			} else if prefix.starts_with(b"RIFF") {
+				let info = audio::wav_info(&prefix)?;
+				(info.rate, info.channels, info.seconds, info.truncated)
+			} else {
+				return None;
+			};
+			sound_facts(&mut facts, rate, channels, seconds, more);
+		}
+		Detected::Image | Detected::Font | Detected::Binary => {}
+		_ => return None,
+	}
+	Some(Preview {
+		checking: false,
+		kind: Kind::Hex { note: String::new() },
+		hex,
+		facts,
+	})
+}
+
+fn ogg_metadata(
+	reader: &PakReader,
+	entry: &Entry,
+	cancelled: &dyn Fn() -> bool,
+) -> Result<Option<(u32, u16, f32)>, String> {
+	let mut head = Vec::new();
+	let mut tail = std::collections::VecDeque::with_capacity(OGG_TAIL + browse::CHUNK);
+	browse::read_checked(reader, entry, browse::CHUNK, cancelled, |chunk, _, _| {
+		if head.len() < OGG_HEAD {
+			let keep = chunk.len().min(OGG_HEAD - head.len());
+			head.extend_from_slice(&chunk[..keep]);
+		}
+		tail.extend(chunk);
+		if tail.len() > OGG_TAIL {
+			tail.drain(..tail.len() - OGG_TAIL);
+		}
+	})?;
+	let Ok(stream) = lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(&head)) else {
+		return Ok(None);
+	};
+	let rate = stream.ident_hdr.audio_sample_rate;
+	let channels = stream.ident_hdr.audio_channels.into();
+	let bytes = tail.make_contiguous();
+	let Some(seconds) = last_ogg_seconds(bytes, rate) else {
+		return Ok(None);
+	};
+	Ok(Some((rate, channels, seconds)))
 }
 
 impl Preview {
@@ -549,15 +645,22 @@ fn image_size(data: &[u8]) -> Option<(u32, u32)> {
 	None
 }
 
-/// The length of an Ogg stream from the granule position of its last page: exact, without decoding.
-fn ogg_seconds(data: &[u8], rate: u32) -> Option<f32> {
-	if !data.starts_with(b"OggS") || rate == 0 {
+fn last_ogg_seconds(data: &[u8], rate: u32) -> Option<f32> {
+	if rate == 0 {
 		return None;
 	}
 	let tail = data.len().saturating_sub(64 * 1024);
 	let at = data[tail..].windows(4).rposition(|w| w == b"OggS")? + tail;
 	let granule = u64::from_le_bytes(data.get(at + 6..at + 14)?.try_into().ok()?);
 	(granule != u64::MAX).then(|| granule as f32 / rate as f32)
+}
+
+/// The length of an Ogg stream from the granule position of its last page: exact, without decoding.
+fn ogg_seconds(data: &[u8], rate: u32) -> Option<f32> {
+	if !data.starts_with(b"OggS") {
+		return None;
+	}
+	last_ogg_seconds(data, rate)
 }
 
 fn duration(seconds: f32) -> String {
@@ -650,25 +753,25 @@ fn scaled(pixels: &[u8], width: usize, height: usize, max: usize) -> ColorImage 
 
 /// Aion textures are often plain 32-bit DDS, which the `image` crate does not decode: it handles the DXT
 /// variants only. This reads the uncompressed case; everything else still goes through `image`.
-fn decode_dds(data: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
+fn decode_dds(data: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Option<(Vec<u8>, usize, usize)>, String> {
 	if data.len() < 128 || &data[..4] != b"DDS " {
-		return None;
+		return Ok(None);
 	}
 	let word = |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
 	let (width, height) = (word(16) as usize, word(12) as usize);
 	let fourcc = word(84);
 	if fourcc != 0 || width == 0 || height == 0 {
-		return None;
+		return Ok(None);
 	}
 	let bits = word(88) as usize;
 	if bits != 24 && bits != 32 {
-		return None;
+		return Ok(None);
 	}
 	let (red, green, blue, alpha) = (word(92), word(96), word(100), word(104));
 	let stride = bits / 8;
 	let start = 128;
 	if data.len() < start + width * height * stride {
-		return None;
+		return Ok(None);
 	}
 
 	let channel = |mask: u32, value: u32| -> u8 {
@@ -682,6 +785,9 @@ fn decode_dds(data: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
 
 	let mut pixels = Vec::with_capacity(width * height * 4);
 	for index in 0..width * height {
+		if index & 0x3fff == 0 && cancelled() {
+			return Err("Cancelled".into());
+		}
 		let at = start + index * stride;
 		let value = match stride {
 			4 => u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]),
@@ -692,7 +798,7 @@ fn decode_dds(data: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
 		pixels.push(channel(blue, value));
 		pixels.push(if alpha == 0 { 255 } else { channel(alpha, value) });
 	}
-	Some((pixels, width, height))
+	Ok(Some((pixels, width, height)))
 }
 
 /// `goto` scrolls a text preview to that line, from 1; it is meant for one frame.
@@ -1017,7 +1123,7 @@ mod tests {
 		data.extend_from_slice(&[255, 0, 0, 255]);
 		data.extend_from_slice(&[255, 255, 255, 255]);
 
-		let (pixels, width, height) = decode_dds(&data).expect("decoded");
+		let (pixels, width, height) = decode_dds(&data, &|| false).unwrap().expect("decoded");
 		assert_eq!((width, height), (2, 2));
 		assert_eq!(&pixels[..4], &[255, 0, 0, 255], "first pixel is red");
 		assert_eq!(&pixels[4..8], &[0, 255, 0, 255], "second is green");
@@ -1027,7 +1133,7 @@ mod tests {
 	fn rejects_compressed_dds() {
 		let mut data = dds_header(2, 2);
 		data[84..88].copy_from_slice(b"DXT1");
-		assert!(decode_dds(&data).is_none());
+		assert!(decode_dds(&data, &|| false).unwrap().is_none());
 	}
 
 	#[test]

@@ -287,36 +287,76 @@ pub struct Decoded<T = Vec<u8>> {
 	pub utf8: Option<Utf8Origin>,
 }
 
+/// Whether the decoded prefix already contains the whole XML declaration, or cannot start one.
+fn declaration_ready(s: &str) -> bool {
+	let body = s.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+	if body.starts_with("<?xml") {
+		body.contains("?>")
+	} else {
+		!"<?xml".starts_with(body)
+	}
+}
+
 /// The one-shot decoder reserves three bytes per code unit. Sample the start of large
 /// documents so mostly ASCII XML can usually be converted in a single smaller allocation.
-fn decoded_utf16(body: &[u8], big_endian: bool) -> Result<String> {
+/// The declaration is rewritten while the decoded prefix is still small, avoiding a pass over
+/// the whole document when an encoding value or the added declaration changes its length.
+fn decode_utf16(body: &[u8], big_endian: bool, rewrite: bool) -> Result<(String, Declared)> {
 	use encoding_rs::{DecoderResult, UTF_16BE, UTF_16LE};
 	const SAMPLE: usize = 128 * 1024;
 	let enc = if big_endian { UTF_16BE } else { UTF_16LE };
 	let mut decoder = enc.new_decoder_without_bom_handling();
 	let max = decoder.max_utf8_buffer_length_without_replacement(body.len()).unwrap();
 	let mut output = String::with_capacity(max.min(SAMPLE * 3 / 2 + 8));
-	let mut input = body;
+	let mut declared_original = None;
 	if body.len() > SAMPLE {
 		let (result, read) = decoder.decode_to_string_without_replacement(&body[..SAMPLE], &mut output, false);
 		if result != DecoderResult::InputEmpty {
 			return xml_err("invalid UTF-16");
 		}
-		input = &body[read..];
+		if rewrite && declaration_ready(&output) {
+			declared_original = Some(declared(&output));
+			set_utf8_declaration(&mut output);
+		}
 		let estimate = (output.len() as u64 * body.len() as u64 / SAMPLE as u64) as usize + body.len() / 16;
 		output.reserve_exact(estimate.min(max).saturating_sub(output.len()));
-	}
-	loop {
-		let (result, read) = decoder.decode_to_string_without_replacement(input, &mut output, true);
-		match result {
-			DecoderResult::InputEmpty => return Ok(output),
-			DecoderResult::Malformed(_, _) => return xml_err("invalid UTF-16"),
-			DecoderResult::OutputFull => {
-				input = &input[read..];
-				output.reserve_exact(decoder.max_utf8_buffer_length_without_replacement(input.len()).unwrap());
+		let mut input = &body[read..];
+		loop {
+			let (result, read) = decoder.decode_to_string_without_replacement(input, &mut output, true);
+			match result {
+				DecoderResult::InputEmpty => break,
+				DecoderResult::Malformed(_, _) => return xml_err("invalid UTF-16"),
+				DecoderResult::OutputFull => {
+					input = &input[read..];
+					output.reserve_exact(decoder.max_utf8_buffer_length_without_replacement(input.len()).unwrap());
+				}
 			}
 		}
+	} else {
+		let (result, _) = decoder.decode_to_string_without_replacement(body, &mut output, true);
+		if result != DecoderResult::InputEmpty {
+			return xml_err("invalid UTF-16");
+		}
+		if rewrite {
+			declared_original = Some(declared(&output));
+			set_utf8_declaration(&mut output);
+		}
 	}
+	if rewrite && declared_original.is_none() {
+		declared_original = Some(declared(&output));
+		set_utf8_declaration(&mut output);
+	}
+	let declared = declared_original.unwrap_or_else(|| declared(&output));
+	Ok((output, declared))
+}
+
+#[cfg(test)]
+fn decoded_utf16(body: &[u8], big_endian: bool) -> Result<String> {
+	decode_utf16(body, big_endian, false).map(|(s, _)| s)
+}
+
+fn decoded_utf16_utf8(body: &[u8], big_endian: bool) -> Result<(String, Declared)> {
+	decode_utf16(body, big_endian, true)
 }
 
 /// Turns any client form into readable text. 8-bit text is passed through unchanged.
@@ -351,12 +391,8 @@ pub(crate) fn decode_view<'a>(data: &'a [u8], file_name: &str, encoding: Encodin
 		&& plain.len() % 2 == 0
 		&& let Some(big_endian) = utf16_bom(&plain)
 	{
-		let mut s = decoded_utf16(&plain[2..], big_endian)?;
-		let origin = Utf8Origin {
-			big_endian,
-			declared: declared(&s),
-		};
-		set_utf8_declaration(&mut s);
+		let (s, declared) = decoded_utf16_utf8(&plain[2..], big_endian)?;
+		let origin = Utf8Origin { big_endian, declared };
 		return Ok(Decoded {
 			form,
 			text: Cow::Owned(s.into_bytes()),
@@ -472,6 +508,31 @@ mod tests {
 			assert_eq!(decoded_utf16(&bytes[2..], be).unwrap(), source);
 			bytes.extend_from_slice(&if be { 0xd800u16.to_be_bytes() } else { 0xd800u16.to_le_bytes() });
 			assert!(decoded_utf16(&bytes[2..], be).is_err());
+		}
+	}
+
+	#[test]
+	fn streaming_utf16_rewrite_matches_one_shot_conversion_across_samples() {
+		let long = format!(
+			"<?xml version='1.0' encoding='UTF-16'?>\n{}{}",
+			"a".repeat(200_000),
+			"한\n".repeat(100)
+		);
+		for source in [
+			"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<a>ok</a>".to_owned(),
+			"<root>без декларации</root>".to_owned(),
+			" \n<?xml encoding='UTF-16' standalone='yes'?>\n<a/>".to_owned(),
+			long,
+		] {
+			for be in [true, false] {
+				let bytes = utf16_bytes(&source, be);
+				let raw = decoded_utf16(&bytes[2..], be).unwrap();
+				let expected_declared = declared(&raw);
+				let mut expected = raw;
+				set_utf8_declaration(&mut expected);
+				let (got, declared) = decoded_utf16_utf8(&bytes[2..], be).unwrap();
+				assert_eq!((got, declared), (expected, expected_declared));
+			}
 		}
 	}
 

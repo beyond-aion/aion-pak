@@ -19,11 +19,24 @@ impl Summary {
 		if data.is_empty() {
 			return;
 		}
-		let keep = data.len().min(TEXT_LIMIT - self.head.len());
-		self.head.extend_from_slice(&data[..keep]);
+		if self.head.len() < TEXT_LIMIT {
+			let keep = data.len().min(TEXT_LIMIT - self.head.len());
+			self.head.extend_from_slice(&data[..keep]);
+		}
 		self.bytes += data.len();
 		self.newlines += data.iter().filter(|&&b| b == b'\n').count();
 		self.ends_with_lf = data.ends_with(b"\n");
+	}
+
+	/// Text output is mostly characters: once the visible head is full only size and newlines matter.
+	fn add_char(&mut self, c: char) {
+		if self.head.len() < TEXT_LIMIT {
+			self.add(c.encode_utf8(&mut [0; 4]).as_bytes());
+		} else {
+			self.bytes += c.len_utf8();
+			self.newlines += usize::from(c == '\n');
+			self.ends_with_lf = c == '\n';
+		}
 	}
 
 	fn kind(&self, checking: bool) -> Kind {
@@ -46,7 +59,7 @@ struct Compiled<'a> {
 
 impl text::Out for Compiled<'_> {
 	fn push(&mut self, c: char) {
-		self.summary.add(c.encode_utf8(&mut [0; 4]).as_bytes());
+		self.summary.add_char(c);
 	}
 
 	fn push_str(&mut self, s: &str) {
@@ -120,14 +133,18 @@ pub(super) fn preview(
 	let mut decrypted = Vec::new();
 	let mut first_preview = Some(publish);
 	let mut form = Form::Text;
+	let mut prefix = Vec::with_capacity(HEX_LIMIT);
 
 	browse::read_checked(reader, entry, CHUNK, cancelled, |chunk, first, last| {
-		raw.add(chunk);
 		if first {
 			form = xml::detect(chunk);
 			if form == Form::Encrypted {
 				encrypted = crypt::Decryptor::new(chunk, crypt::stem(name));
 			}
+		}
+		if prefix.len() < HEX_LIMIT {
+			let keep = chunk.len().min(HEX_LIMIT - prefix.len());
+			prefix.extend_from_slice(&chunk[..keep]);
 		}
 		if form == Form::Compiled {
 			// Avoid doubling to the next power of two for the last allocation.
@@ -138,6 +155,7 @@ pub(super) fn preview(
 			compiled.extend_from_slice(chunk);
 			return;
 		}
+		raw.add(chunk);
 		let bytes = if let Some(cipher) = &mut encrypted {
 			decrypted.clear();
 			decrypted.extend_from_slice(if first { &chunk[2..] } else { chunk });
@@ -170,17 +188,16 @@ pub(super) fn preview(
 			send(Preview {
 				checking: true,
 				kind: current.kind(true),
-				hex: raw.head[..HEX_LIMIT].to_vec(),
+				hex: prefix.clone(),
 				facts: Vec::new(),
 			});
 		}
 	})?;
 
-	let hex = raw.head[..HEX_LIMIT].to_vec();
-	let mut facts = facts(name, &raw.head, Detected::Text);
-	if !raw.head.starts_with(&[0xef, 0xbb, 0xbf])
-		&& !raw.head.starts_with(&[0xff, 0xfe])
-		&& !raw.head.starts_with(&[0xfe, 0xff])
+	let mut facts = facts(name, &prefix, Detected::Text);
+	if !prefix.starts_with(&[0xef, 0xbb, 0xbf])
+		&& !prefix.starts_with(&[0xff, 0xfe])
+		&& !prefix.starts_with(&[0xfe, 0xff])
 		&& let Some((_, label)) = facts.iter_mut().find(|(k, _)| *k == "ENCODING")
 	{
 		*label = encoding.label().into();
@@ -193,8 +210,17 @@ pub(super) fn preview(
 		};
 		if text::write(&compiled, "UTF-8", &mut output).is_ok() {
 			output.summary
+		} else if cancelled() {
+			return Err("Cancelled".into());
 		} else {
-			raw
+			let mut fallback = Summary::default();
+			for chunk in compiled.chunks(CHUNK) {
+				if cancelled() {
+					return Err("Cancelled".into());
+				}
+				fallback.add(chunk);
+			}
+			fallback
 		}
 	} else if let Some(decoded) = utf16 {
 		decoded.summary
@@ -208,7 +234,7 @@ pub(super) fn preview(
 	Ok(Preview {
 		checking: false,
 		kind: summary.kind(false),
-		hex,
+		hex: prefix,
 		facts,
 	})
 }

@@ -268,15 +268,25 @@ pub fn scan_forms(
 			.fold((0u64, 0u64), |(f, b), (index, _)| (f + 1, b + all[*index].size as u64));
 		progress.add_total(files, bytes);
 
-		let mut published = false;
-		for (index, _) in &entries {
-			if progress.cancelled() {
-				return Ok("cancelled".to_owned());
-			}
-			if let Some(form) = early_form(&reader, &all[*index]) {
-				forms[*index].store(form as u8, Relaxed);
-				published = true;
-			}
+		let published = entries
+			.par_iter()
+			.fold(
+				|| false,
+				|published, (index, _)| {
+					if progress.cancelled() {
+						return published;
+					}
+					if let Some(form) = early_form(&reader, &all[*index]) {
+						forms[*index].store(form as u8, Relaxed);
+						true
+					} else {
+						published
+					}
+				},
+			)
+			.reduce(|| false, |a, b| a || b);
+		if progress.cancelled() {
+			return Ok("cancelled".to_owned());
 		}
 		if published {
 			ctx.request_repaint();

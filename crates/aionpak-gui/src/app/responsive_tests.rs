@@ -684,3 +684,88 @@ fn confirmation_pauses_job_time_and_stops_busy_animation() {
 	fs::remove_dir_all(out).unwrap();
 	fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn stored_entries_stream_in_place_and_still_check_crc() {
+	let mut bytes = Vec::with_capacity(300_000);
+	let mut x = 0x1234_5678u32;
+	for _ in 0..300_000 {
+		x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+		bytes.push((x >> 24) as u8);
+	}
+	let path = fixture("stored", &[("random.bin", &bytes)]);
+	let ar = browse::load(&path).unwrap();
+	let entry = &ar.reader.entries()[0];
+	assert_eq!(entry.method, aionpak_commons::pak::METHOD_STORE);
+	let mut seen = Vec::new();
+	browse::read_checked(&ar.reader, entry, browse::CHUNK, || false, |chunk, _, _| {
+		seen.extend_from_slice(chunk)
+	})
+	.unwrap();
+	assert_eq!(seen, bytes);
+	let calls = std::cell::Cell::new(0);
+	let visited = std::cell::Cell::new(0);
+	let err = browse::read_checked(
+		&ar.reader,
+		entry,
+		browse::CHUNK,
+		|| {
+			calls.set(calls.get() + 1);
+			calls.get() > 1
+		},
+		|_, _, _| visited.set(visited.get() + 1),
+	)
+	.unwrap_err();
+	assert_eq!((err.as_str(), visited.get()), ("Cancelled", 1));
+	let bad = fixture("stored-bad", &[("bad.xml", &bytes)]);
+	let bad_ar = browse::load(&bad).unwrap();
+	let err = browse::read_checked(
+		&bad_ar.reader,
+		&bad_ar.reader.entries()[0],
+		browse::CHUNK,
+		|| false,
+		|_, _, _| {},
+	)
+	.unwrap_err();
+	assert!(err.contains("CRC"), "{err}");
+	drop(ar);
+	drop(bad_ar);
+	fs::remove_file(path).unwrap();
+	fs::remove_file(bad).unwrap();
+}
+
+#[test]
+fn large_sound_details_read_only_the_header() {
+	let mut wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+	wav.extend_from_slice(&16u32.to_le_bytes());
+	wav.extend_from_slice(&1u16.to_le_bytes());
+	wav.extend_from_slice(&2u16.to_le_bytes());
+	wav.extend_from_slice(&48000u32.to_le_bytes());
+	wav.extend_from_slice(&(48000u32 * 2 * 2).to_le_bytes());
+	wav.extend_from_slice(&4u16.to_le_bytes());
+	wav.extend_from_slice(&16u16.to_le_bytes());
+	wav.extend_from_slice(b"data");
+	wav.extend_from_slice(&576_000u32.to_le_bytes());
+	wav.resize(wav.len() + 576_000, 0);
+	let path = fixture("wav-meta", &[("song.wav", &wav)]);
+	let ar = browse::load(&path).unwrap();
+	let ctx = egui::Context::default();
+	let mut pane = preview::Pane::default();
+	let deadline = Instant::now() + Duration::from_secs(5);
+	loop {
+		pane.update(&ctx, &ar, 0, DetailTab::Metadata);
+		if !pane.pending() {
+			break;
+		}
+		assert!(Instant::now() < deadline);
+		std::thread::yield_now();
+	}
+	let result = pane.update(&ctx, &ar, 0, DetailTab::Metadata).unwrap();
+	assert!(matches!(result.kind, preview::Kind::Hex { .. }));
+	assert_eq!(result.hex, wav[..512]);
+	assert!(result.facts.contains(&("SOUND", "48000 Hz · stereo".into())));
+	assert!(result.facts.contains(&("LENGTH", "3.0 s".into())));
+	drop(pane);
+	drop(ar);
+	fs::remove_file(path).unwrap();
+}

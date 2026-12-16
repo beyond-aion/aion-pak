@@ -64,6 +64,13 @@ struct Chunk {
 }
 
 pub fn parse(data: &[u8]) -> Result<Model, String> {
+	parse_with_cancel(data, &|| false)
+}
+
+pub fn parse_with_cancel(data: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Model, String> {
+	if cancelled() {
+		return Err("Cancelled".into());
+	}
 	if data.get(..8) != Some(SIGNATURE) {
 		return Err("not an Aion model (no NCAion signature)".into());
 	}
@@ -79,6 +86,9 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
 	}
 	let mut chunks = Vec::with_capacity(count);
 	for i in 0..count {
+		if i & 0x3ff == 0 && cancelled() {
+			return Err("Cancelled".into());
+		}
 		let at = table + 4 + i * 16;
 		chunks.push(Chunk {
 			kind: r.u32(at).ok_or_else(bad)?,
@@ -90,7 +100,10 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
 
 	// Each mesh once, placed by the first node that shows it; meshes no node shows (some characters) unplaced.
 	let mut placed: Vec<(usize, Option<[f32; 16]>)> = Vec::new();
-	for chunk in chunks.iter().filter(|c| c.kind == NODE) {
+	for (position, chunk) in chunks.iter().filter(|c| c.kind == NODE).enumerate() {
+		if position & 0x3ff == 0 && cancelled() {
+			return Err("Cancelled".into());
+		}
 		let at = chunk.offset + 16 + 64;
 		let object = r.u32(at).ok_or_else(bad)?;
 		let Some(mesh) = by_id(object).filter(|c| c.kind == MESH) else {
@@ -119,6 +132,9 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
 	// Repeated or overlapping chunk offsets must not expand a small file into unbounded geometry.
 	let mut remaining = data.len();
 	for (index, tm) in placed {
+		if cancelled() {
+			return Err("Cancelled".into());
+		}
 		let at = chunks[index].offset + 20;
 		let (Some(vertex_count), Some(face_count)) = (r.u32(at), r.u32(at + 8)) else {
 			continue;
@@ -137,6 +153,9 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
 			.ok_or("overlapping mesh data")?;
 		let base = vertices.len() as u32;
 		for v in 0..vertex_count {
+			if v & 0x3fff == 0 && cancelled() {
+				return Err("Cancelled".into());
+			}
 			let p = vertex_at + v * 24;
 			let (x, y, z) = (r.f32(p).unwrap_or(0.0), r.f32(p + 4).unwrap_or(0.0), r.f32(p + 8).unwrap_or(0.0));
 			let point = match tm {
@@ -155,6 +174,9 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
 			vertices.push(point);
 		}
 		for f in 0..face_count {
+			if f & 0x3fff == 0 && cancelled() {
+				return Err("Cancelled".into());
+			}
 			let p = face_at + f * 20;
 			let corner = |k: usize| r.u32(p + k * 4).unwrap_or(u32::MAX);
 			let (a, b, c) = (corner(0), corner(1), corner(2));
@@ -164,6 +186,9 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
 			}
 		}
 		meshes += 1;
+	}
+	if cancelled() {
+		return Err("Cancelled".into());
 	}
 	if triangles.is_empty() {
 		return Err("no triangles in this model".into());

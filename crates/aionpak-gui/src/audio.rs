@@ -114,14 +114,14 @@ pub fn decode(data: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Clip, String>
 	let (samples, rate, channels, truncated) = if data.starts_with(b"OggS") {
 		ogg(data, cancelled)?
 	} else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE" {
-		wav(data)?
+		wav(data, cancelled)?
 	} else {
 		return Err("neither Ogg Vorbis nor WAV".into());
 	};
 	if samples.is_empty() {
 		return Err("no samples".into());
 	}
-	let envelope = envelope(&samples, channels as usize);
+	let envelope = envelope(&samples, channels as usize, cancelled)?;
 	Ok(Clip {
 		samples: Arc::new(samples),
 		rate,
@@ -154,8 +154,22 @@ fn ogg(data: &[u8], cancelled: &dyn Fn() -> bool) -> Result<(Vec<i16>, u32, u16,
 	Ok((samples, rate, channels, truncated))
 }
 
-/// PCM only, 8, 16, 24 or 32 bits: what the client ships.
-fn wav(data: &[u8]) -> Result<(Vec<i16>, u32, u16, bool), String> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WavInfo {
+	pub rate: u32,
+	pub channels: u16,
+	pub seconds: f32,
+	pub truncated: bool,
+}
+
+struct WavFormat {
+	tag: u16,
+	channels: u16,
+	rate: u32,
+	bits: u16,
+}
+
+fn wav_data(data: &[u8]) -> Result<(WavFormat, &[u8], usize), String> {
 	let u16_at = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
 	let u32_at = |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
 	let mut at = 12;
@@ -166,49 +180,89 @@ fn wav(data: &[u8]) -> Result<(Vec<i16>, u32, u16, bool), String> {
 		let body = at + 8;
 		let end = body.saturating_add(size).min(data.len());
 		if id == b"fmt " && end - body >= 16 {
-			format = Some((u16_at(body), u16_at(body + 2), u32_at(body + 4), u16_at(body + 14)));
+			format = Some(WavFormat {
+				tag: u16_at(body),
+				channels: u16_at(body + 2),
+				rate: u32_at(body + 4),
+				bits: u16_at(body + 14),
+			});
 		} else if id == b"data" {
-			let (tag, channels, rate, bits) = format.ok_or("WAV: data before its format")?;
-			if tag != 1 && tag != 0xFFFE {
-				return Err(format!("WAV: format {tag} is not PCM"));
-			}
-			let bytes = &data[body..end];
-			let width = (bits as usize).div_ceil(8);
-			let limit = MAX_SECONDS as usize * rate as usize * channels as usize;
-			let count = (bytes.len() / width.max(1)).min(limit);
-			let samples = (0..count)
-				.map(|i| {
-					let s = &bytes[i * width..i * width + width];
-					match width {
-						1 => ((s[0] as i16) - 128) << 8,
-						2 => i16::from_le_bytes([s[0], s[1]]),
-						3 => i16::from_le_bytes([s[1], s[2]]),
-						_ => i16::from_le_bytes([s[2], s[3]]),
-					}
-				})
-				.collect();
-			return Ok((samples, rate, channels, bytes.len() / width.max(1) > limit));
+			let format = format.ok_or("WAV: data before its format")?;
+			return Ok((format, &data[body..end], size));
 		}
-		at = body + size + (size & 1);
+		at = body.saturating_add(size).saturating_add(size & 1);
 	}
 	Err("WAV: no data".into())
 }
 
-fn envelope(samples: &[i16], channels: usize) -> Vec<(f32, f32)> {
+/// Header facts only: enough for the Details tab without decoding the whole sound.
+pub fn wav_info(data: &[u8]) -> Option<WavInfo> {
+	if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+		return None;
+	}
+	let (format, _, size) = wav_data(data).ok()?;
+	if (format.tag != 1 && format.tag != 0xFFFE) || format.rate == 0 || format.channels == 0 {
+		return None;
+	}
+	let width = usize::from(format.bits).div_ceil(8).max(1);
+	let total = size / width;
+	if total == 0 {
+		return None;
+	}
+	let limit = MAX_SECONDS as usize * format.rate as usize * format.channels as usize;
+	let count = total.min(limit);
+	Some(WavInfo {
+		rate: format.rate,
+		channels: format.channels,
+		seconds: count as f32 / f32::from(format.channels) / format.rate as f32,
+		truncated: total > limit,
+	})
+}
+
+/// PCM only, 8, 16, 24 or 32 bits: what the client ships.
+fn wav(data: &[u8], cancelled: &dyn Fn() -> bool) -> Result<(Vec<i16>, u32, u16, bool), String> {
+	let (format, bytes, _) = wav_data(data)?;
+	if format.tag != 1 && format.tag != 0xFFFE {
+		return Err(format!("WAV: format {} is not PCM", format.tag));
+	}
+	let width = usize::from(format.bits).div_ceil(8).max(1);
+	let limit = MAX_SECONDS as usize * format.rate as usize * format.channels as usize;
+	let total = bytes.len() / width;
+	let count = total.min(limit);
+	let mut samples = Vec::with_capacity(count);
+	for i in 0..count {
+		if i & 0x3fff == 0 && cancelled() {
+			return Err("Cancelled".into());
+		}
+		let s = &bytes[i * width..i * width + width];
+		samples.push(match width {
+			1 => ((s[0] as i16) - 128) << 8,
+			2 => i16::from_le_bytes([s[0], s[1]]),
+			3 => i16::from_le_bytes([s[1], s[2]]),
+			_ => i16::from_le_bytes([s[2], s[3]]),
+		});
+	}
+	Ok((samples, format.rate, format.channels, total > limit))
+}
+
+fn envelope(samples: &[i16], channels: usize, cancelled: &dyn Fn() -> bool) -> Result<Vec<(f32, f32)>, String> {
 	let frames = samples.len() / channels.max(1);
 	let per = frames.div_ceil(ENVELOPE).max(1);
-	(0..ENVELOPE)
-		.map(|column| {
-			let from = (column * per * channels).min(samples.len());
-			let to = ((column + 1) * per * channels).min(samples.len());
-			let (mut low, mut high) = (0i16, 0i16);
-			for &s in &samples[from..to] {
-				low = low.min(s);
-				high = high.max(s);
-			}
-			(low as f32 / 32768.0, high as f32 / 32768.0)
-		})
-		.collect()
+	let mut out = Vec::with_capacity(ENVELOPE);
+	for column in 0..ENVELOPE {
+		if column & 15 == 0 && cancelled() {
+			return Err("Cancelled".into());
+		}
+		let from = (column * per * channels).min(samples.len());
+		let to = ((column + 1) * per * channels).min(samples.len());
+		let (mut low, mut high) = (0i16, 0i16);
+		for &s in &samples[from..to] {
+			low = low.min(s);
+			high = high.max(s);
+		}
+		out.push((low as f32 / 32768.0, high as f32 / 32768.0));
+	}
+	Ok(out)
 }
 
 #[cfg(target_os = "linux")]
@@ -438,5 +492,25 @@ mod tests {
 		let clip = decode(&data, &|| false).unwrap();
 		assert_eq!((clip.rate, clip.channels), (8000, 1));
 		assert_eq!(clip.samples.as_slice(), &[1000, -2000]);
+		let info = wav_info(&data).unwrap();
+		assert_eq!((info.rate, info.channels, info.truncated), (8000, 1, false));
+		assert!((info.seconds - 2.0 / 8000.0).abs() < 1e-6);
+	}
+
+	#[test]
+	fn wav_info_reads_the_declared_size_from_a_header_prefix() {
+		let mut data = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+		data.extend_from_slice(&16u32.to_le_bytes());
+		data.extend_from_slice(&1u16.to_le_bytes());
+		data.extend_from_slice(&2u16.to_le_bytes());
+		data.extend_from_slice(&8000u32.to_le_bytes());
+		data.extend_from_slice(&32000u32.to_le_bytes());
+		data.extend_from_slice(&4u16.to_le_bytes());
+		data.extend_from_slice(&16u16.to_le_bytes());
+		data.extend_from_slice(b"data");
+		data.extend_from_slice(&16000u32.to_le_bytes());
+		let info = wav_info(&data).unwrap();
+		assert_eq!((info.rate, info.channels, info.truncated), (8000, 2, false));
+		assert!((info.seconds - 0.5).abs() < 1e-6);
 	}
 }

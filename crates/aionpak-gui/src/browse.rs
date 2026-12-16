@@ -21,6 +21,18 @@ pub fn prefix(reader: &PakReader, entry: &aionpak_commons::pak::Entry, limit: us
 	Ok(bytes)
 }
 
+/// Read the whole entry in chunks with cancellation and size/CRC checks. Large previews can
+/// stop decompressing at the next chunk instead of waiting for the complete buffer.
+pub fn read_cancellable(
+	reader: &PakReader,
+	entry: &aionpak_commons::pak::Entry,
+	cancelled: impl Fn() -> bool,
+) -> Result<Vec<u8>, String> {
+	let mut data = Vec::with_capacity(entry.size as usize);
+	read_checked(reader, entry, CHUNK, cancelled, |bytes, _, _| data.extend_from_slice(bytes))?;
+	Ok(data)
+}
+
 /// Verify the entire entry without keeping it in memory. Fixed chunk boundaries let consumers
 /// distinguish a split UTF-8 character from invalid input and publish a short prefix immediately.
 pub fn read_checked(
@@ -32,18 +44,58 @@ pub fn read_checked(
 ) -> Result<(), String> {
 	use std::io::Read;
 	let (head, tail) = reader.split(entry).map_err(|e| e.to_string())?;
-	let mut raw = head.as_slice().chain(tail);
-	let mut decoder;
-	let stream: &mut dyn Read = if entry.method == aionpak_commons::pak::METHOD_DEFLATE {
-		decoder = flate2::bufread::DeflateDecoder::new(raw);
-		&mut decoder
-	} else {
-		&mut raw
-	};
 	let describe = |e| format!("{}: {e}", entry.name_lossy());
-	let mut stream = flate2::CrcReader::new(stream);
+	let size = entry.size as usize;
+	if entry.method != aionpak_commons::pak::METHOD_DEFLATE {
+		let head = head.as_slice();
+		let total = head.len() + tail.len();
+		if total < size {
+			return Err(format!("{}: failed to fill whole buffer", entry.name_lossy()));
+		}
+		let mut hasher = flate2::Crc::new();
+		let mut left = size;
+		let mut first = true;
+		let mut tail_at = 0;
+		while left != 0 {
+			if cancelled() {
+				return Err("Cancelled".into());
+			}
+			if first {
+				let n = left.min(first_size).min(512);
+				let mut buffer = [0; 512];
+				let from_head = head.len().min(n);
+				buffer[..from_head].copy_from_slice(&head[..from_head]);
+				if n > from_head {
+					buffer[from_head..n].copy_from_slice(&tail[..n - from_head]);
+				}
+				tail_at = n.saturating_sub(head.len());
+				hasher.update(&buffer[..n]);
+				left -= n;
+				visit(&buffer[..n], true, left == 0);
+				first = false;
+			} else {
+				let n = left.min(CHUNK);
+				let chunk = &tail[tail_at..tail_at + n];
+				tail_at += n;
+				hasher.update(chunk);
+				left -= n;
+				visit(chunk, false, left == 0);
+			}
+		}
+		if total > size {
+			return Err(format!("{}: data exceeds the declared size", entry.name_lossy()));
+		}
+		let crc = hasher.sum();
+		if crc != entry.crc {
+			return Err(format!("{}: CRC {crc:08x}, expected {:08x}", entry.name_lossy(), entry.crc));
+		}
+		return Ok(());
+	}
+	let raw = head.as_slice().chain(tail);
+	let mut decoder = flate2::bufread::DeflateDecoder::new(raw);
+	let mut stream = flate2::CrcReader::new(&mut decoder as &mut dyn Read);
 	let mut buffer = [0; CHUNK];
-	let mut left = entry.size as usize;
+	let mut left = size;
 	let mut first = true;
 	while left != 0 {
 		if cancelled() {
