@@ -30,4 +30,4 @@ rayon = "1.12.0"
 mimalloc = { git = "https://github.com/microsoft/mimalloc", tag = "v3.7.2", features = [] }
 
 [build-dependencies]
-winresource = "0.1"
+winresource = "0.1.34"
