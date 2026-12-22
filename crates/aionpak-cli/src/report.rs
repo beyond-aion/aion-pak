@@ -53,7 +53,7 @@ impl Display {
 			};
 			while !flag.load(Relaxed) {
 				tick();
-				thread::sleep(Duration::from_millis(100));
+				thread::park_timeout(Duration::from_millis(100));
 			}
 			tick();
 			bar.finish_and_clear();
@@ -67,6 +67,7 @@ impl Display {
 	pub fn finish(mut self) {
 		self.stop.store(true, Relaxed);
 		if let Some(t) = self.thread.take() {
+			t.thread().unpark();
 			let _ = t.join();
 		}
 	}
@@ -76,6 +77,7 @@ impl Drop for Display {
 	fn drop(&mut self) {
 		self.stop.store(true, Relaxed);
 		if let Some(t) = self.thread.take() {
+			t.thread().unpark();
 			let _ = t.join();
 		}
 	}
