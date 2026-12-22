@@ -59,7 +59,8 @@ Section and file icons are painted from primitives in `icons.rs`; the mark and t
 `theme.rs`: an A of two ice-white blades with an aether crystal in its counter, deep slate on the light base.
 On Linux, `desktop.rs` writes the `.desktop` file and the icon on start, since Wayland gives a window no other
 way to show its icon. `cargo run -p aionpak-gui --example
-export_icon` writes the PNGs in `assets/icons` and `assets/aionpak.ico` from the same polygons.
+export_icon` writes the PNGs in `assets/icons` and `assets/aionpak.ico` from the same polygons. The program ships
+those PNGs, so the start does not draw them; a test compares them with the polygons.
 
 ## Renderer
 

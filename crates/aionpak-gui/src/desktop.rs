@@ -10,7 +10,12 @@ use std::path::{Path, PathBuf};
 /// The window's app id, the `.desktop` file's name and the icon's name.
 pub const APP_ID: &str = "aionpak";
 
-const ICON_SIZES: [u32; 4] = [48, 128, 256, 512];
+const ICONS: [(u32, &[u8]); 4] = [
+	(48, include_bytes!("../../../assets/icons/aionpak-48.png")),
+	(128, include_bytes!("../../../assets/icons/aionpak-128.png")),
+	(256, include_bytes!("../../../assets/icons/aionpak-256.png")),
+	(512, include_bytes!("../../../assets/icons/aionpak-512.png")),
+];
 
 fn data_home() -> Option<PathBuf> {
 	std::env::var_os("XDG_DATA_HOME")
@@ -41,6 +46,10 @@ fn entry(exe: &Path) -> String {
 /// Writes the menu entry and the icons when they are missing or out of date. Failures are ignored: the app
 /// works the same, only with the generic icon.
 pub fn register() {
+	// A debug build is a trial run: the menu keeps starting the program it started before.
+	if cfg!(debug_assertions) {
+		return;
+	}
 	// A distribution package (the AUR one, say) installs its own entry for every user; a second one would only
 	// shadow it.
 	if installed_system_wide() {
@@ -51,19 +60,16 @@ pub fn register() {
 	};
 	let desktop = data.join("applications").join(format!("{APP_ID}.desktop"));
 	let wanted = entry(&exe);
-	let icons_present = ICON_SIZES
-		.iter()
-		.all(|size| icon_path(&data, *size).exists());
+	let icons_present = ICONS.iter().all(|(size, _)| icon_path(&data, *size).exists());
 	if icons_present && std::fs::read_to_string(&desktop).is_ok_and(|current| current == wanted) {
 		return;
 	}
-	for size in ICON_SIZES {
+	for (size, png) in ICONS {
 		let path = icon_path(&data, size);
-		let icon = crate::theme::app_icon(size);
 		if let Some(dir) = path.parent() {
 			let _ = std::fs::create_dir_all(dir);
 		}
-		let _ = image::save_buffer(&path, &icon.rgba, size, size, image::ColorType::Rgba8);
+		let _ = std::fs::write(&path, png);
 	}
 	if let Some(dir) = desktop.parent() {
 		let _ = std::fs::create_dir_all(dir);
@@ -89,6 +95,15 @@ fn icon_path(data: &Path, size: u32) -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn shipped_icons_match_the_drawing() {
+		for (size, png) in ICONS {
+			let shipped = image::load_from_memory(png).unwrap().into_rgba8();
+			assert_eq!(shipped.dimensions(), (size, size));
+			assert!(shipped.into_raw() == crate::theme::app_icon(size).rgba, "run the export_icon example ({size} px)");
+		}
+	}
 
 	#[test]
 	fn exec_is_quoted() {

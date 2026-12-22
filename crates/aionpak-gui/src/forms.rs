@@ -1,5 +1,6 @@
 //! The forms of the work screens: paths, options and the button that starts the job.
 
+use crate::dialog;
 use crate::jobs;
 use crate::theme::{self, Palette};
 use aionpak_commons::ops::{self, FlavorMode, XmlMode};
@@ -19,16 +20,22 @@ enum Pick {
 	Save,
 }
 
-fn pick(pick: Pick, title: &str, current: Option<&PathBuf>) -> Option<PathBuf> {
-	let mut dialog = rfd::FileDialog::new().set_title(title);
-	if let Some(start) = current.and_then(|path| if path.is_dir() { Some(path.as_path()) } else { path.parent() }) {
-		dialog = dialog.set_directory(start);
-	}
-	match pick {
-		Pick::Folder => dialog.pick_folder(),
-		Pick::Save => dialog.add_filter("Aion archive", &["pak"]).save_file(),
-		Pick::Either => dialog.pick_file(),
-	}
+/// Opens the dialog; `dialog::answer` with the same `id` gives the path once it is chosen.
+fn pick(ctx: &egui::Context, id: egui::Id, pick: Pick, title: &str, current: Option<&PathBuf>) {
+	let title = title.to_owned();
+	let current = current.cloned();
+	dialog::ask(ctx, id, move || {
+		let mut dialog = rfd::FileDialog::new().set_title(title);
+		if let Some(start) = current.as_deref().and_then(|path| if path.is_dir() { Some(path) } else { path.parent() }) {
+			dialog = dialog.set_directory(start);
+		}
+		let path = match pick {
+			Pick::Folder => dialog.pick_folder(),
+			Pick::Save => dialog.add_filter("Aion archive", &["pak"]).save_file(),
+			Pick::Either => dialog.pick_file(),
+		};
+		path.into_iter().collect()
+	});
 }
 
 fn field_label(ui: &mut egui::Ui, pal: &Palette, label: &str) -> egui::Response {
@@ -66,24 +73,25 @@ fn path_row(ui: &mut egui::Ui, pal: &Palette, label: &str, value: &mut Option<Pa
 		if ui.add(edit).changed() {
 			*value = (!text.is_empty()).then(|| PathBuf::from(text));
 		}
-		let picked = match kind {
+		let id = ui.make_persistent_id(("path-dialog", label, hint));
+		match kind {
 			Pick::Folder | Pick::Save => {
 				let label = if matches!(kind, Pick::Save) { "Save as…" } else { "Browse…" };
-				ui.button(label).clicked().then(|| pick(kind, hint, value.as_ref())).flatten()
+				if ui.button(label).clicked() {
+					pick(ui.ctx(), id, kind, hint, value.as_ref());
+				}
 			}
 			Pick::Either => {
 				let file = ui.button("File…").clicked();
 				let folder = ui.button("Folder…").clicked();
 				if file {
-					pick(Pick::Either, hint, value.as_ref())
+					pick(ui.ctx(), id, Pick::Either, hint, value.as_ref());
 				} else if folder {
-					pick(Pick::Folder, hint, value.as_ref())
-				} else {
-					None
+					pick(ui.ctx(), id, Pick::Folder, hint, value.as_ref());
 				}
 			}
-		};
-		if let Some(path) = picked {
+		}
+		if let Some(path) = dialog::answer(ui.ctx(), id).and_then(|paths| paths.into_iter().next()) {
 			*value = Some(path);
 		}
 	});
@@ -172,12 +180,9 @@ impl ExtractBar {
 		}
 	}
 
-	/// Makes sure there is a destination, asking for one if there is none yet. False if the user cancelled.
-	pub fn ensure_out(&mut self) -> bool {
-		if self.out.is_none() {
-			self.out = pick(Pick::Folder, "Extract to", None);
-		}
-		self.out.is_some()
+	/// Asks for a destination; the answer comes from `dialog::answer` under `id`.
+	pub fn ask_out(&self, ctx: &egui::Context, id: egui::Id) {
+		pick(ctx, id, Pick::Folder, "Extract to", self.out.as_ref());
 	}
 
 	pub fn encoding(&self) -> Option<Encoding> {
@@ -199,9 +204,11 @@ impl ExtractBar {
 			if ui.add(edit).changed() {
 				self.out = (!text.is_empty()).then(|| PathBuf::from(text));
 			}
-			if ui.button("Browse…").on_hover_text("The folder the files are written under").clicked()
-				&& let Some(path) = pick(Pick::Folder, "Extract to", self.out.as_ref())
-			{
+			let id = egui::Id::unique("extract-to-dialog");
+			if ui.button("Browse…").on_hover_text("The folder the files are written under").clicked() {
+				self.ask_out(ui.ctx(), id);
+			}
+			if let Some(path) = dialog::answer(ui.ctx(), id).and_then(|paths| paths.into_iter().next()) {
 				self.out = Some(path);
 			}
 			ui.add_space(6.0);

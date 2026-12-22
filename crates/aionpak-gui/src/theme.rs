@@ -609,7 +609,9 @@ const ICON_BLADE_BOTTOM: u32 = 0xBFD9E2;
 const ICON_CRYSTAL: u32 = 0x62D6E8;
 const ICON_FACET: u32 = 0xFFFFFF;
 
-/// Window icon, drawn from the same polygons so the app never ships a stale bitmap.
+/// The app icon, drawn from the same polygons as the mark. The program itself ships the PNG files that
+/// `examples/export_icon.rs` makes of it; a test in `desktop.rs` keeps the two the same.
+#[allow(dead_code)]
 pub fn app_icon(px: u32) -> egui::IconData {
 	const SS: usize = 4;
 	let n = px.clamp(16, 1024) as usize;

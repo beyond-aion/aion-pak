@@ -8,6 +8,7 @@ mod responsive_tests;
 use crate::browse::{self, Archive};
 use crate::clock;
 use crate::compare_view;
+use crate::dialog;
 use crate::folder::{self, FolderAction, FolderView};
 use crate::forms;
 use crate::icons::{self, Glyph};
@@ -301,6 +302,8 @@ pub struct Shell {
 	search_form: forms::SearchForm,
 	search_view: search_view::SearchView,
 	extract_bar: forms::ExtractBar,
+	/// An extraction that waits for its destination to be picked.
+	wants_out: Option<Extraction>,
 	pak_form: forms::PakForm,
 	convert_form: forms::ConvertForm,
 	compare_form: forms::CompareForm,
@@ -311,6 +314,20 @@ pub struct Shell {
 	last_window_save: Instant,
 }
 
+/// What to extract, with the place it was asked for: another archive or folder opened meanwhile drops it.
+enum Extraction {
+	Archive(PathBuf, Option<HashSet<String>>),
+	Folder(PathBuf, Option<Vec<PathBuf>>),
+}
+
+fn open_id() -> egui::Id {
+	egui::Id::unique("open-dialog")
+}
+
+fn destination_id() -> egui::Id {
+	egui::Id::unique("destination-dialog")
+}
+
 impl Shell {
 	pub fn new(ctx: &egui::Context, settings: Settings, path: Option<PathBuf>) -> Self {
 		let pane_open = settings.pane_open;
@@ -318,6 +335,7 @@ impl Shell {
 		crate::audio::set_volume(settings.volume);
 		let mut shell = Shell {
 			handed_drag: false,
+			wants_out: None,
 			extract_bar: forms::ExtractBar::new(settings.out.clone()),
 			settings,
 			writes: crate::worker::Latest::flushing(),
@@ -699,7 +717,7 @@ impl Shell {
 		if self.log.len() > LOG_LIMIT {
 			let old = self.log.pop_front().unwrap();
 			self.log_errors -= usize::from(old.error);
-			self.log_wrap.tops.pop_front();
+			self.log_wrap.drop_first();
 			// The picked lines move up with the rest; those dropped are gone.
 			if !self.log_selected.is_empty() {
 				self.log_selected = self.log_selected.iter().filter_map(|i| i.checked_sub(1)).collect();
@@ -760,6 +778,12 @@ impl Shell {
 	}
 
 	fn poll(&mut self, ctx: &egui::Context) {
+		if let Some(path) = dialog::answer(ctx, open_id()).and_then(|paths| paths.into_iter().next()) {
+			self.open(ctx, path);
+		}
+		if let Some(chosen) = dialog::answer(ctx, destination_id()) {
+			self.destination_picked(ctx, chosen.into_iter().next());
+		}
 		while let Ok(error) = self.launcher.errors.try_recv() {
 			self.log_line(true, error);
 			self.log_open = true;
@@ -922,22 +946,17 @@ impl Shell {
 	}
 
 	fn pick_archive(&mut self, ctx: &egui::Context) {
-		if let Some(path) = rfd::FileDialog::new()
-			.add_filter("Aion archive", &["pak"])
-			.set_title("Open an archive")
-			.pick_file()
-		{
-			self.open(ctx, path);
-		}
+		dialog::ask(ctx, open_id(), || {
+			let dialog = rfd::FileDialog::new().add_filter("Aion archive", &["pak"]).set_title("Open an archive");
+			dialog.pick_file().into_iter().collect()
+		});
 	}
 
 	fn pick_folder(&mut self, ctx: &egui::Context) {
-		if let Some(path) = rfd::FileDialog::new()
-			.set_title("Open a client folder")
-			.pick_folder()
-		{
-			self.open(ctx, path);
-		}
+		dialog::ask(ctx, open_id(), || {
+			let dialog = rfd::FileDialog::new().set_title("Open a client folder");
+			dialog.pick_folder().into_iter().collect()
+		});
 	}
 
 	/// Our own title bar: the window has no decorations, so dragging, double-click and the three buttons are ours.
@@ -1610,7 +1629,7 @@ impl Shell {
 			Some(TableAction::Extract(key)) => {
 				if !self.busy() {
 					let names = self.names_of(&[RowKey::Folder(key)]);
-					self.extract_archive(Some(names));
+					self.extract_archive(ui.ctx(), Some(names));
 				}
 			}
 			None => {}
@@ -1760,21 +1779,21 @@ impl Shell {
 				self.section = Section::Verify;
 				self.start_verify();
 			}
-			WorkspaceAction::ExtractAll => self.extract_archive(None),
+			WorkspaceAction::ExtractAll => self.extract_archive(ctx, None),
 			WorkspaceAction::ExtractShown => {
 				let keys: Vec<RowKey> = self.items.iter().filter_map(Item::key).collect();
 				let names = self.names_of(&keys);
-				self.extract_archive(Some(names));
+				self.extract_archive(ctx, Some(names));
 			}
 			WorkspaceAction::ExtractSelected => {
 				let keys: Vec<RowKey> = self.selection.iter().cloned().collect();
 				let names = self.names_of(&keys);
-				self.extract_archive(Some(names));
+				self.extract_archive(ctx, Some(names));
 			}
-			WorkspaceAction::ExtractTree => self.extract_folder(None),
+			WorkspaceAction::ExtractTree => self.extract_folder(ctx, None),
 			WorkspaceAction::ExtractPaks => {
 				let paks = self.folder.as_ref().map(FolderView::selected_paks).unwrap_or_default();
-				self.extract_folder(Some(paks));
+				self.extract_folder(ctx, Some(paks));
 			}
 		}
 	}
@@ -1787,11 +1806,24 @@ impl Shell {
 		expand(archive, keys.iter()).map(|index| archive.rows[index].name.clone()).collect()
 	}
 
-	/// The options of an extraction, asking for a destination if there is none yet.
-	fn extract_request(&mut self, filter: Option<HashSet<String>>) -> Option<jobs::ExtractRequest> {
-		if !self.extract_bar.ensure_out() {
-			return None;
+	/// Runs the extraction that waited for its destination, unless the dialog was cancelled, a job started since, or
+	/// Browse has moved on.
+	fn destination_picked(&mut self, ctx: &egui::Context, out: Option<PathBuf>) {
+		let waiting = self.wants_out.take();
+		let Some(out) = out else { return };
+		self.extract_bar.out = Some(out);
+		if self.busy() {
+			return;
 		}
+		match (waiting, self.open_in_browse()) {
+			(Some(Extraction::Archive(path, names)), Some(open)) if open == path => self.extract_archive(ctx, names),
+			(Some(Extraction::Folder(path, paks)), Some(open)) if open == path => self.extract_folder(ctx, paks),
+			_ => {}
+		}
+	}
+
+	/// The options of an extraction.
+	fn extract_request(&mut self, filter: Option<HashSet<String>>) -> Option<jobs::ExtractRequest> {
 		let out = self.extract_bar.out.clone()?;
 		if self.settings.out.as_ref() != Some(&out) {
 			self.settings.out = Some(out.clone());
@@ -1804,7 +1836,12 @@ impl Shell {
 		})
 	}
 
-	fn extract_archive(&mut self, names: Option<HashSet<String>>) {
+	fn extract_archive(&mut self, ctx: &egui::Context, names: Option<HashSet<String>>) {
+		if self.extract_bar.out.is_none() {
+			self.wants_out = self.open_in_browse().map(|path| Extraction::Archive(path, names));
+			self.extract_bar.ask_out(ctx, destination_id());
+			return;
+		}
 		let Some(request) = self.extract_request(names) else {
 			return;
 		};
@@ -1815,7 +1852,12 @@ impl Shell {
 		self.start_job(job);
 	}
 
-	fn extract_folder(&mut self, paks: Option<Vec<PathBuf>>) {
+	fn extract_folder(&mut self, ctx: &egui::Context, paks: Option<Vec<PathBuf>>) {
+		if self.extract_bar.out.is_none() {
+			self.wants_out = self.open_in_browse().map(|path| Extraction::Folder(path, paks));
+			self.extract_bar.ask_out(ctx, destination_id());
+			return;
+		}
 		let Some(request) = self.extract_request(None) else {
 			return;
 		};
@@ -2634,13 +2676,64 @@ fn relative(text: &str, base: Option<&Path>) -> String {
 	text.replace(&prefix, "")
 }
 
-/// Heights of wrapped lines, kept between frames: measuring every line of a long log on each frame would cost far
-/// more than drawing the few in view.
+/// Heights of wrapped lines, kept between frames. Laying out every line of a long log takes a quarter of a second, and
+/// a new width needs all of them again, so a line has a height guessed from its length until it comes into view.
 #[derive(Default)]
 struct WrapCache {
 	width: f32,
+	lines: VecDeque<WrappedLine>,
 	/// Absolute offsets let a rolling log evict the oldest line without measuring the others again.
 	tops: VecDeque<f64>,
+}
+
+struct WrappedLine {
+	chars: usize,
+	/// Room above the line, and the text's own height.
+	space: f32,
+	height: f32,
+	measured: bool,
+}
+
+impl WrapCache {
+	fn drop_first(&mut self) {
+		self.lines.pop_front();
+		self.tops.pop_front();
+	}
+
+	/// Sets the offsets of the lines after `from` by the heights.
+	fn stack(&mut self, from: usize) {
+		self.tops.truncate(from + 1);
+		let mut top = self.tops[from];
+		for line in self.lines.range(from..) {
+			top += f64::from(line.space + line.height.max(14.0) + LINE_GAP);
+			self.tops.push_back(top);
+		}
+	}
+
+	/// Lays out the lines of `range` that only have a guess, until they fill `room`. True when a height changed.
+	fn measure(&mut self, range: impl Iterator<Item = usize>, room: f32, layout: impl Fn(usize) -> f32) -> bool {
+		let mut filled = 0.0;
+		let mut changed = None;
+		for i in range {
+			if filled > room {
+				break;
+			}
+			let line = &mut self.lines[i];
+			if !line.measured {
+				let height = layout(i);
+				if height != line.height {
+					line.height = height;
+					changed = Some(changed.map_or(i, |first: usize| first.min(i)));
+				}
+				line.measured = true;
+			}
+			filled += line.space + line.height.max(14.0) + LINE_GAP;
+		}
+		if let Some(first) = changed {
+			self.stack(first);
+		}
+		changed.is_some()
+	}
 }
 
 const LINE_PREFIX_GAP: f32 = 12.0;
@@ -2648,8 +2741,8 @@ const LINE_GAP: f32 = 4.0;
 /// Room above a line that starts an operation, so the rule stands apart from the run before it.
 const RULE_SPACE: f32 = 10.0;
 
-/// Lines that wrap to the width instead of ending in "…", virtualised: their heights are measured once, and only
-/// those in view are laid out and painted. `line` gives a line's prefix (a time or a tag) with its colour and its
+/// Lines that wrap to the width instead of ending in "…", virtualised: only those in view are laid out and
+/// painted. `line` gives a line's prefix (a time or a tag) with its colour and its
 /// text with its colour. Returns the line clicked, among those `clickable` allows.
 #[allow(clippy::too_many_arguments)]
 fn wrapped_list(
@@ -2667,31 +2760,65 @@ fn wrapped_list(
 ) -> Option<LineEvent> {
 	let font = FontId::new(12.0, FontFamily::Monospace);
 	let width = (ui.available_width() - prefix_width - LINE_PREFIX_GAP - 14.0).max(80.0);
-	if (cache.width - width).abs() > 0.5 || cache.tops.len() > count + 1 || cache.tops.is_empty() {
-		cache.width = width;
-		cache.tops.clear();
-		cache.tops.push_back(0.0);
+	let (row_height, advance) = ui.fonts_mut(|fonts| (fonts.row_height(&font), fonts.glyph_width(&font, '0')));
+	let columns = ((width / advance) as usize).max(1);
+	let guess = |chars: usize| chars.div_ceil(columns).max(1) as f32 * row_height;
+	let scroll_id = ui.make_persistent_id(&id);
+	let view = ui.available_height();
+	let offset = egui::scroll_area::State::load(ui.ctx(), scroll_id).map(|state| state.clamped_offset().y);
+	if cache.lines.len() > count || cache.tops.len() != cache.lines.len() + 1 {
+		cache.lines.clear();
+		cache.tops = VecDeque::from([0.0]);
 	}
-	while cache.tops.len() <= count {
-		let (_, _, text, color) = line(cache.tops.len() - 1);
-		let height = ui.fonts_mut(|fonts| fonts.layout(text, font.clone(), color, width).size().y);
-		let top = cache.tops.back().copied().unwrap_or(0.0);
-		let rule = if rule_at(cache.tops.len() - 1) { RULE_SPACE } else { 0.0 };
-		cache.tops.push_back(top + f64::from(rule + height.max(14.0) + LINE_GAP));
+	let height_before = (cache.tops[cache.lines.len()] - cache.tops[0]) as f32;
+	if (cache.width - width).abs() > 0.5 {
+		cache.width = width;
+		for line in &mut cache.lines {
+			line.height = guess(line.chars);
+			line.measured = false;
+		}
+		cache.stack(0);
+	}
+	let known = cache.lines.len();
+	for i in known..count {
+		let chars = line(i).2.chars().count();
+		let space = if rule_at(i) { RULE_SPACE } else { 0.0 };
+		cache.lines.push_back(WrappedLine { chars, space, height: guess(chars), measured: false });
+	}
+	if known < count {
+		cache.stack(known);
+	}
+	// What is about to show gets its real height before the list is placed, so nothing moves under the eye.
+	let context = ui.ctx().clone();
+	let layout = |i: usize| {
+		let (_, _, text, color) = line(i);
+		context.fonts_mut(|fonts| fonts.layout(text, font.clone(), color, width).size().y)
+	};
+	let first_at = |cache: &WrapCache, y: f32| {
+		cache.tops.partition_point(|top| *top <= cache.tops[0] + f64::from(y)).saturating_sub(1).min(count)
+	};
+	if stick_to_bottom && offset.is_none_or(|offset| offset + view >= height_before - 1.0) {
+		cache.measure((0..count).rev(), view, layout);
+	} else {
+		let first = first_at(cache, offset.unwrap_or(0.0));
+		cache.measure(first..count, view, layout);
 	}
 	let base = cache.tops[0];
 	let total = (cache.tops[count] - base) as f32;
 	let pal = theme::pal(ui.ctx());
 	let mut event = None;
 	egui::ScrollArea::vertical()
-		.id_salt(id)
+		.id_salt(&id)
 		.auto_shrink([false, false])
 		.stick_to_bottom(stick_to_bottom)
 		.show_viewport(ui, |ui, viewport| {
 			ui.set_height(total);
 			let origin = ui.max_rect().min;
 			let full_width = ui.max_rect().width();
-			let first = cache.tops.partition_point(|top| *top <= base + f64::from(viewport.min.y)).saturating_sub(1);
+			let first = first_at(cache, viewport.min.y);
+			if cache.measure(first..count, viewport.height(), layout) {
+				ui.ctx().request_repaint();
+			}
 			for i in first..count {
 				let top = (cache.tops[i] - base) as f32;
 				if top > viewport.max.y {

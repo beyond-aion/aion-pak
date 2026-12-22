@@ -769,3 +769,57 @@ fn large_sound_details_read_only_the_header() {
 	drop(ar);
 	fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn a_long_log_lays_out_only_what_shows_and_shows_it_at_its_real_height() {
+	let ctx = egui::Context::default();
+	theme::install(&ctx, &Default::default(), Density::Comfortable);
+	let texts: Vec<String> = (0..5000).map(|i| "Data/some folder/ ".repeat(i % 23) + &i.to_string()).collect();
+	let mut cache = WrapCache::default();
+	for (width, frames) in [(700.0, 3), (420.0, 3)] {
+		for _ in 0..frames {
+			let input = egui::RawInput {
+				screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 400.0))),
+				..Default::default()
+			};
+			let mut output = ctx.run_ui(input, |ui| {
+				let line = |i: usize| (String::new(), Color32::WHITE, texts[i].clone(), Color32::WHITE);
+				wrapped_list(ui, &mut cache, "log", texts.len(), &|_| false, 0.0, true, &line, &|_| false, None);
+			});
+			output.textures_delta.clear();
+		}
+		let measured: Vec<usize> = (0..texts.len()).filter(|&i| cache.lines[i].measured).collect();
+		assert_eq!(measured.last(), Some(&(texts.len() - 1)), "the end of the log shows first");
+		assert!(measured.len() < 100, "{} lines were laid out", measured.len());
+		for i in measured {
+			let font = FontId::new(12.0, FontFamily::Monospace);
+			let real = ctx.fonts_mut(|f| f.layout(texts[i].clone(), font, Color32::WHITE, cache.width).size().y);
+			assert_eq!(cache.lines[i].height, real);
+			let step = (cache.tops[i + 1] - cache.tops[i]) as f32;
+			assert!((step - real.max(14.0) - LINE_GAP).abs() < 0.01);
+		}
+	}
+}
+
+#[test]
+fn an_extraction_waits_for_its_destination_and_for_the_same_archive() {
+	let path = fixture("destination", &[("one.txt", b"1")]);
+	let out = std::env::temp_dir().join(format!("aionpak-destination-{}", std::process::id()));
+	let ctx = egui::Context::default();
+	let mut shell = Shell::new(&ctx, Settings { reopen: false, ..Settings::default() }, None);
+	shell.archive = Some(browse::load(&path).unwrap());
+	shell.wants_out = Some(Extraction::Archive("another.pak".into(), None));
+	shell.destination_picked(&ctx, Some(out.clone()));
+	assert!(shell.job.is_none() && shell.wants_out.is_none());
+	shell.wants_out = Some(Extraction::Archive(path.clone(), None));
+	shell.destination_picked(&ctx, None);
+	assert!(shell.job.is_none(), "a cancelled dialog extracts nothing");
+	shell.wants_out = Some(Extraction::Archive(path.clone(), None));
+	shell.destination_picked(&ctx, Some(out.clone()));
+	let job = shell.job.take().expect("started");
+	extraction_done(&job).unwrap();
+	assert_eq!(fs::read(out.join("one.txt")).unwrap(), b"1");
+	drop(shell);
+	fs::remove_dir_all(out).unwrap();
+	fs::remove_file(path).unwrap();
+}

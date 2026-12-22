@@ -7,6 +7,7 @@ mod clock;
 mod compare_view;
 #[cfg(target_os = "linux")]
 mod desktop;
+mod dialog;
 mod folder;
 mod forms;
 mod icons;
@@ -169,6 +170,11 @@ fn attach_console() {
 	}
 }
 
+/// The icon as a ready picture: drawing it takes several milliseconds of every start.
+fn window_icon() -> egui::IconData {
+	eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icons/aionpak-128.png")).unwrap_or_default()
+}
+
 /// Opens the window with the given renderer. Linux builds carry OpenGL only, which is a fraction of the size of
 /// the wgpu stack; Windows builds carry both, see Cargo.toml.
 fn run(path: Option<PathBuf>, renderer: eframe::Renderer) -> eframe::Result {
@@ -187,7 +193,7 @@ fn run(path: Option<PathBuf>, renderer: eframe::Renderer) -> eframe::Result {
 		// paints the whole window opaque, so nothing shows through.
 		.with_transparent(cfg!(windows))
 		.with_min_inner_size([900.0, 580.0])
-		.with_icon(Arc::new(theme::app_icon(128)));
+		.with_icon(Arc::new(window_icon()));
 	viewport = match settings.window {
 		Some((width, height, x, y)) => viewport
 			.with_inner_size([width.max(900.0), height.max(580.0)])
