@@ -56,7 +56,7 @@ windows-sys = { version = "0.101", features = [
 
 # The log stamps every line with the local time, which the C library already knows.
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 # The sound preview opens PulseAudio (or PipeWire's stand-in for it) at run time: a system without it still runs.
 [target.'cfg(target_os = "linux")'.dependencies]
