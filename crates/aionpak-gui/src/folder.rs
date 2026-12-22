@@ -381,7 +381,7 @@ impl FolderView {
 		}
 		let shown = self.shown();
 		let mut pick = None;
-		let height = theme::density(ui.ctx()).row_height();
+		let height = theme::ROW_HEIGHT;
 		let has_parent = !self.dir.as_os_str().is_empty();
 		let offset = usize::from(has_parent);
 		let scroll_to_cursor = std::mem::take(&mut self.scroll_to_cursor);

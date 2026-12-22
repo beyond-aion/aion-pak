@@ -1,7 +1,7 @@
 //! What survives between runs: the look, where the window was, the last destination and the recent archives.
 //! A plain `key=value` file, read once at start and written whole on every change.
 
-use crate::theme::{Accent, Density, Look, Theme};
+use crate::theme::{Accent, Look, Theme};
 use std::path::{Path, PathBuf};
 
 /// How many recently opened archives and folders the empty workspace offers.
@@ -10,7 +10,6 @@ pub const RECENT_LIMIT: usize = 8;
 #[derive(Clone)]
 pub struct Settings {
 	pub look: Look,
-	pub density: Density,
 	/// Width, height, x and y of the last window that was not maximised.
 	pub window: Option<(f32, f32, f32, f32)>,
 	/// Where the last extraction went, offered again next time.
@@ -33,7 +32,6 @@ impl Default for Settings {
 	fn default() -> Self {
 		Settings {
 			look: Look::default(),
-			density: Density::Comfortable,
 			window: None,
 			out: None,
 			recent: Vec::new(),
@@ -80,11 +78,6 @@ impl Settings {
 					}
 				}
 				"accent" => accent = Accent::from_key(value).or(accent),
-				"density" => {
-					if let Some(density) = Density::ALL.into_iter().find(|density| density.key() == value) {
-						settings.density = density;
-					}
-				}
 				"window" => {
 					let mut parts = value.split(',').map(|part| part.trim().parse::<f32>().ok());
 					let mut next = || parts.next().flatten();
@@ -122,10 +115,9 @@ impl Settings {
 	fn render(&self) -> String {
 		let look = &self.look;
 		let mut text = format!(
-			"theme={}\naccent={}\ndensity={}\n",
+			"theme={}\naccent={}\n",
 			look.theme.key(),
-			look.accent.key(),
-			self.density.key()
+			look.accent.key()
 		);
 		if let Some((w, h, x, y)) = self.window {
 			text.push_str(&format!("window={w:.0},{h:.0},{x:.0},{y:.0}\n"));
@@ -181,7 +173,6 @@ mod tests {
 				theme: Theme::Dark,
 				accent: Accent::Gold,
 			},
-			density: Density::Compact,
 			window: Some((1200.0, 800.0, 10.0, 20.0)),
 			out: Some(PathBuf::from("/tmp/out")),
 			recent: Vec::new(),
@@ -197,7 +188,6 @@ mod tests {
 		settings.remember(Path::new("/a.pak"));
 		let back = Settings::parse(&settings.render());
 		assert_eq!(back.look, settings.look);
-		assert_eq!(back.density, Density::Compact);
 		assert_eq!(back.window, settings.window);
 		assert_eq!(back.out, settings.out);
 		assert_eq!(back.last_archive, settings.last_archive);

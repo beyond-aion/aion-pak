@@ -10,7 +10,6 @@ use egui::{
 use std::sync::Arc;
 
 const PALETTE_KEY: &str = "aionpak.palette";
-const DENSITY_KEY: &str = "aionpak.density";
 
 /// Radius of a card, shared so the outline can be repainted over content that covers it.
 pub const CARD_RADIUS: u8 = 10;
@@ -131,73 +130,11 @@ impl Default for Look {
 	}
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Density {
-	Comfortable,
-	Compact,
-}
-
-impl Density {
-	pub const ALL: [Density; 2] = [Density::Comfortable, Density::Compact];
-
-	pub fn label(self) -> &'static str {
-		match self {
-			Density::Comfortable => "Comfortable",
-			Density::Compact => "Compact",
-		}
-	}
-
-	pub fn key(self) -> &'static str {
-		match self {
-			Density::Comfortable => "comfortable",
-			Density::Compact => "compact",
-		}
-	}
-
-	/// Height of one archive row.
-	pub fn row_height(self) -> f32 {
-		match self {
-			Density::Comfortable => 26.0,
-			Density::Compact => 21.0,
-		}
-	}
-
-	/// Height of the table header above the rows.
-	pub fn header_height(self) -> f32 {
-		match self {
-			Density::Comfortable => 28.0,
-			Density::Compact => 22.0,
-		}
-	}
-
-	pub fn inspector_width(self) -> f32 {
-		match self {
-			Density::Comfortable => 340.0,
-			Density::Compact => 300.0,
-		}
-	}
-}
-
-/// The interface density in force, stored next to the palette.
-pub fn density(ctx: &egui::Context) -> Density {
-	ctx.data(|data| data.get_temp(egui::Id::unique(DENSITY_KEY)))
-		.unwrap_or(Density::Comfortable)
-}
-
-pub fn set_density(ctx: &egui::Context, density: Density) {
-	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(DENSITY_KEY), density));
-	ctx.all_styles_mut(|style| spacing_for(&mut style.spacing, density));
-}
-
-fn spacing_for(spacing: &mut egui::style::Spacing, density: Density) {
-	let (padding, interact, gap) = match density {
-		Density::Comfortable => (egui::vec2(12.0, 6.0), egui::vec2(40.0, 30.0), 8.0),
-		Density::Compact => (egui::vec2(10.0, 4.0), egui::vec2(38.0, 25.0), 6.0),
-	};
-	spacing.button_padding = padding;
-	spacing.interact_size = interact;
-	spacing.item_spacing.y = gap;
-}
+/// Height of one archive row.
+pub const ROW_HEIGHT: f32 = 21.0;
+/// Height of the table header above the rows.
+pub const HEADER_HEIGHT: f32 = 22.0;
+pub const INSPECTOR_WIDTH: f32 = 300.0;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -284,9 +221,8 @@ pub fn pal(ctx: &egui::Context) -> Palette {
 }
 
 /// Fonts, spacing and widget states. Called once, before the first frame.
-pub fn install(ctx: &egui::Context, look: &Look, density: Density) {
+pub fn install(ctx: &egui::Context, look: &Look) {
 	ctx.set_fonts(fonts());
-	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(DENSITY_KEY), density));
 	apply(ctx, look);
 }
 
@@ -299,8 +235,7 @@ pub fn apply(ctx: &egui::Context, look: &Look) {
 		Theme::Light => egui::ThemePreference::Light,
 	});
 	let palette = Palette::new(ctx.theme() == egui::Theme::Dark, look);
-	let current_density = density(ctx);
-	ctx.all_styles_mut(|style| *style = style_for(&palette, current_density));
+	ctx.all_styles_mut(|style| *style = style_for(&palette));
 	set_current(ctx, palette);
 }
 
@@ -340,7 +275,7 @@ pub(crate) fn fonts() -> FontDefinitions {
 	fonts
 }
 
-fn style_for(palette: &Palette, density: Density) -> egui::Style {
+fn style_for(palette: &Palette) -> egui::Style {
 	let mut style = egui::Style {
 		text_styles: [
 			(TextStyle::Small, FontId::new(11.5, family("medium"))),
@@ -354,11 +289,12 @@ fn style_for(palette: &Palette, density: Density) -> egui::Style {
 	};
 
 	let spacing = &mut style.spacing;
-	spacing.item_spacing = egui::vec2(8.0, 8.0);
+	spacing.item_spacing = egui::vec2(8.0, 6.0);
 	spacing.window_margin = egui::Margin::same(12);
 	spacing.menu_margin = egui::Margin::same(6);
 	spacing.scroll = egui::style::ScrollStyle::floating();
-	spacing_for(spacing, density);
+	spacing.button_padding = egui::vec2(10.0, 4.0);
+	spacing.interact_size = egui::vec2(38.0, 25.0);
 
 	style.visuals = visuals(palette);
 	style

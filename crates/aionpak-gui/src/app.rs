@@ -17,7 +17,7 @@ use crate::open;
 use crate::preview;
 use crate::search_view;
 use crate::settings::Settings;
-use crate::theme::{self, Accent, Density, Palette, Theme};
+use crate::theme::{self, Accent, Palette, Theme};
 use crate::units::{human_bytes, human_time};
 use egui::{
 	Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Key, Label, Layout, Margin, Modifiers, Rect,
@@ -331,7 +331,7 @@ fn destination_id() -> egui::Id {
 impl Shell {
 	pub fn new(ctx: &egui::Context, settings: Settings, path: Option<PathBuf>) -> Self {
 		let pane_open = settings.pane_open;
-		theme::install(ctx, &settings.look, settings.density);
+		theme::install(ctx, &settings.look);
 		crate::audio::set_volume(settings.volume);
 		let mut shell = Shell {
 			handed_drag: false,
@@ -1366,7 +1366,7 @@ impl Shell {
 		// about under the pointer.
 		let has_details = self.details_open;
 
-		let inspector = theme::density(ui.ctx()).inspector_width();
+		let inspector = theme::INSPECTOR_WIDTH;
 		let side = ui.ctx().animate_bool_with_time(
 			egui::Id::unique("details-side"),
 			has_details && full.width() >= inspector + 460.0,
@@ -2010,7 +2010,6 @@ impl Shell {
 	fn settings_ui(&mut self, ui: &mut egui::Ui) {
 		let pal = theme::pal(ui.ctx());
 		let mut look = self.settings.look;
-		let mut density = self.settings.density;
 		let mut reopen = self.settings.reopen;
 		screen_scroll(ui, |ui| {
 			self.screen_header(ui, Section::Settings);
@@ -2053,17 +2052,6 @@ impl Shell {
 						theme::segmented(ui, &mut reopen, &[(true, "Last place"), (false, "Recent list")]);
 					},
 				);
-				ui.separator();
-				setting_row(ui, &pal, "Density", "Compact fits more rows on screen; the text size stays.", |ui| {
-					theme::segmented(
-						ui,
-						&mut density,
-						&[
-							(Density::Comfortable, Density::Comfortable.label()),
-							(Density::Compact, Density::Compact.label()),
-						],
-					);
-				});
 			});
 
 		});
@@ -2074,11 +2062,6 @@ impl Shell {
 		}
 		if reopen != self.settings.reopen {
 			self.settings.reopen = reopen;
-			self.save_settings();
-		}
-		if density != self.settings.density {
-			self.settings.density = density;
-			theme::set_density(ui.ctx(), density);
 			self.save_settings();
 		}
 	}
@@ -3780,9 +3763,8 @@ fn table(ui: &mut egui::Ui, view: &TableView, pick: &mut Option<Pick>, action: &
 
 	let archive = view.archive;
 	let ctx = ui.ctx().clone();
-	let density = theme::density(&ctx);
-	let row_height = density.row_height();
-	let header_height = density.header_height();
+	let row_height = theme::ROW_HEIGHT;
+	let header_height = theme::HEADER_HEIGHT;
 	// The table paints its rows to the parent's clip rect, over the card's margin and border; keep it inside.
 	ui.set_clip_rect(ui.max_rect());
 	if view.items.is_empty() {

@@ -128,7 +128,7 @@ fn conflicts(ui: &mut Ui, pal: &Palette, question: &Overwrite) {
 				});
 			let rect = header.response.rect;
 			ui.painter().hline(rect.x_range(), rect.bottom(), border);
-			let height = theme::density(ui.ctx()).row_height() + 8.0;
+			let height = theme::ROW_HEIGHT + 8.0;
 			let scroll = &mut ui.spacing_mut().scroll;
 			scroll.floating_width = 4.0;
 			scroll.dormant_handle_opacity = 0.45;

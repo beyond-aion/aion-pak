@@ -245,7 +245,7 @@ fn font_preview_replaces_and_releases_the_sample() {
 	let ar = browse::load(&path).unwrap();
 	let ctx = egui::Context::default();
 	let settings = Settings::default();
-	theme::install(&ctx, &settings.look, settings.density);
+	theme::install(&ctx, &settings.look);
 	let mut pane = preview::Pane::default();
 	let base = theme::fonts().font_data.len();
 	for i in 0..2 {
@@ -773,7 +773,7 @@ fn large_sound_details_read_only_the_header() {
 #[test]
 fn a_long_log_lays_out_only_what_shows_and_shows_it_at_its_real_height() {
 	let ctx = egui::Context::default();
-	theme::install(&ctx, &Default::default(), Density::Comfortable);
+	theme::install(&ctx, &Default::default());
 	let texts: Vec<String> = (0..5000).map(|i| "Data/some folder/ ".repeat(i % 23) + &i.to_string()).collect();
 	let mut cache = WrapCache::default();
 	for (width, frames) in [(700.0, 3), (420.0, 3)] {

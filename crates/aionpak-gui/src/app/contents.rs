@@ -254,7 +254,7 @@ impl Contents {
 		}
 		let mut picked = None;
 		let paths = dir.nested && !short;
-		let height = theme::density(ui.ctx()).row_height() + if paths { 15.0 } else { 0.0 };
+		let height = theme::ROW_HEIGHT + if paths { 15.0 } else { 0.0 };
 		ui.spacing_mut().item_spacing.y = 0.0;
 		scroll.show_rows(ui, height, dir.shown.len(), |ui, range| {
 			for i in range {
