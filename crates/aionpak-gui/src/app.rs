@@ -914,9 +914,41 @@ impl Shell {
 				.map(|file| file.path().to_path_buf())
 				.collect()
 		});
-		// A folder or a .pak opens; anything else dropped is ignored rather than reported as a broken archive.
 		if !dropped.is_empty() {
-			self.resolve(ctx, folder::Request::Drop(dropped), None);
+			self.take_dropped(ctx, dropped);
+		}
+	}
+
+	/// A screen with a path to fill in takes what is dropped on it; on the others a folder or a .pak opens in
+	/// Browse. Anything that does not fit is ignored rather than reported as a broken archive.
+	fn take_dropped(&mut self, ctx: &egui::Context, mut dropped: Vec<PathBuf>) {
+		match self.section {
+			Section::Search | Section::Verify | Section::Compare => {
+				dropped.retain(|path| folder::is_pak(path) || path.is_dir());
+			}
+			Section::Convert => dropped.retain(|path| {
+				path.is_dir() || path.file_name().is_some_and(|n| aionpak_commons::xml::is_xml_name(&n.to_string_lossy()))
+			}),
+			Section::Pak | Section::Optimize => dropped.retain(|path| path.is_dir()),
+			Section::Browse | Section::Help | Section::Settings | Section::About => {
+				self.resolve(ctx, folder::Request::Drop(dropped), None);
+				return;
+			}
+		}
+		if self.section == Section::Compare {
+			self.compare_form.dropped(dropped);
+			return;
+		}
+		let Some(path) = dropped.into_iter().next() else {
+			return;
+		};
+		match self.section {
+			Section::Search => self.search_form.dropped(path),
+			Section::Verify => self.verify_form.dropped(path),
+			Section::Convert => self.convert_form.input = Some(path),
+			Section::Pak => self.pak_form.dir = Some(path),
+			Section::Optimize => self.optimize_form.dropped(path),
+			_ => {}
 		}
 	}
 
@@ -2569,7 +2601,7 @@ impl eframe::App for Shell {
 			});
 
 		self.show_extract_dialog(ui.ctx(), &pal);
-		drop_overlay(ui);
+		drop_overlay(ui, self.section);
 		self.handed_drag |= resize_handles(ui);
 		window_border(ui);
 
@@ -2860,7 +2892,7 @@ fn filter_id() -> egui::Id {
 }
 
 /// While files are dragged over the window, say what dropping them does.
-fn drop_overlay(ui: &mut egui::Ui) {
+fn drop_overlay(ui: &mut egui::Ui, section: Section) {
 	let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
 	if !hovering {
 		return;
@@ -2873,7 +2905,15 @@ fn drop_overlay(ui: &mut egui::Ui) {
 	painter.text(
 		rect.center(),
 		Align2::CENTER_CENTER,
-		"Drop a .pak or a folder to open it",
+		match section {
+			Section::Search => "Drop a .pak or a folder to search in it",
+			Section::Verify => "Drop a .pak or a folder to check it",
+			Section::Compare => "Drop one or two archives or folders to compare",
+			Section::Convert => "Drop an XML or HTML file, or a folder, to convert it",
+			Section::Pak => "Drop a folder to pack it",
+			Section::Optimize => "Drop the client folder",
+			Section::Browse | Section::Help | Section::Settings | Section::About => "Drop a .pak or a folder to open it",
+		},
 		FontId::new(20.0, FontFamily::Proportional),
 		pal.text,
 	);

@@ -626,6 +626,12 @@ impl FollowOpen {
 			self.offered = open;
 		}
 	}
+
+	/// Puts a dropped archive or folder into the field; like a path chosen by hand, it stays there.
+	fn put(&mut self, field: &mut Option<PathBuf>, path: PathBuf) {
+		*field = Some(path);
+		self.offered = None;
+	}
 }
 
 #[derive(Default)]
@@ -639,6 +645,20 @@ impl CompareForm {
 	/// The archive or folder open in Browse goes in as the first side.
 	pub fn follow_open(&mut self, open: Option<&Path>) {
 		self.follow.apply(&mut self.first, open, |_| true);
+	}
+
+	/// Two dropped paths are the two sides. A single one goes into the side still empty, else it is the second.
+	pub fn dropped(&mut self, paths: Vec<PathBuf>) {
+		let mut paths = paths.into_iter();
+		match (paths.next(), paths.next()) {
+			(Some(first), Some(second)) => {
+				self.follow.put(&mut self.first, first);
+				self.second = Some(second);
+			}
+			(Some(path), None) if self.first.is_none() => self.follow.put(&mut self.first, path),
+			(Some(path), None) => self.second = Some(path),
+			(None, _) => {}
+		}
 	}
 
 	pub fn complete(&self) -> bool {
@@ -751,6 +771,10 @@ impl OptimizeForm {
 	/// The client folder open in Browse goes in as the client: a folder with Data/ in it, as a client has.
 	pub fn follow_open(&mut self, open: Option<&Path>) {
 		self.follow.apply(&mut self.client, open, |path| path.join("Data").is_dir());
+	}
+
+	pub fn dropped(&mut self, path: PathBuf) {
+		self.follow.put(&mut self.client, path);
 	}
 
 	/// The largest volume in bytes; 4 GB is one byte more than a zip archive can address, so it is capped.
@@ -914,6 +938,10 @@ impl VerifyForm {
 		self.follow.apply(&mut self.source, open, |_| true);
 	}
 
+	pub fn dropped(&mut self, path: PathBuf) {
+		self.follow.put(&mut self.source, path);
+	}
+
 	/// Points the form at `path` as if Browse had offered it, so it goes on following what is opened next.
 	pub fn point_at(&mut self, path: PathBuf) {
 		self.source = Some(path.clone());
@@ -979,6 +1007,10 @@ impl SearchForm {
 	/// The archive open in Browse, else the folder being browsed, goes in as where to search.
 	pub fn follow_open(&mut self, open: Option<&Path>) {
 		self.follow.apply(&mut self.source, open, |_| true);
+	}
+
+	pub fn dropped(&mut self, path: PathBuf) {
+		self.follow.put(&mut self.source, path);
 	}
 
 	/// Keeps the place searched from now on: a click on a hit opens its archive in Browse, and the field must not

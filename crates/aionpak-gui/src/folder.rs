@@ -512,7 +512,7 @@ impl FolderView {
 	}
 }
 
-fn is_pak(path: &Path) -> bool {
+pub fn is_pak(path: &Path) -> bool {
 	path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pak"))
 }
 

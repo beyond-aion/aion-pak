@@ -823,3 +823,38 @@ fn an_extraction_waits_for_its_destination_and_for_the_same_archive() {
 	fs::remove_dir_all(out).unwrap();
 	fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn a_drop_fills_the_screen_it_lands_on() {
+	let ctx = egui::Context::default();
+	let mut shell = Shell::new(&ctx, Settings::default(), None);
+	shell.resolving.clear();
+	let dir = std::env::temp_dir();
+	let (a, b) = (PathBuf::from("a.pak"), PathBuf::from("b.pak"));
+
+	shell.section = Section::Search;
+	shell.take_dropped(&ctx, vec!["notes.txt".into(), a.clone()]);
+	assert_eq!(shell.search_form.source.as_ref(), Some(&a));
+	shell.take_dropped(&ctx, vec!["notes.txt".into()]);
+	assert_eq!(shell.search_form.source.as_ref(), Some(&a));
+
+	shell.section = Section::Compare;
+	shell.take_dropped(&ctx, vec![a.clone()]);
+	shell.take_dropped(&ctx, vec![b.clone()]);
+	assert_eq!(shell.compare_form.spec(), Some((a.clone(), b.clone())));
+	shell.take_dropped(&ctx, vec![b.clone(), a.clone()]);
+	assert_eq!(shell.compare_form.spec(), Some((b, a.clone())));
+
+	shell.section = Section::Pak;
+	shell.take_dropped(&ctx, vec![a.clone(), dir.clone()]);
+	assert_eq!(shell.pak_form.dir.as_ref(), Some(&dir));
+
+	shell.section = Section::Convert;
+	shell.take_dropped(&ctx, vec![a.clone(), "npc.xml".into()]);
+	assert_eq!(shell.convert_form.input.as_deref(), Some(Path::new("npc.xml")));
+
+	assert!(shell.section == Section::Convert && shell.resolving.is_empty());
+	shell.section = Section::Browse;
+	shell.take_dropped(&ctx, vec![a]);
+	assert_eq!(shell.resolving.len(), 1);
+}
