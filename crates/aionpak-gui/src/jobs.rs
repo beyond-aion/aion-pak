@@ -8,6 +8,7 @@ use aionpak_commons::pak::{Codec, PakReader};
 use aionpak_commons::progress::Progress;
 use aionpak_commons::xml;
 use crate::browse::{self, Stored};
+use crate::edit;
 use aionpak_commons::{compare, optimize, tree, verify};
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -27,6 +28,7 @@ pub enum JobKind {
 	Compare,
 	Optimize,
 	Search,
+	Edit,
 }
 
 pub enum JobEvent {
@@ -322,6 +324,29 @@ pub fn scan_forms(
 			},
 		);
 		Ok(format!("{files} XML and HTML files read"))
+	})
+}
+
+/// Writes an edited file back into its archive. `open` is the reader Browse has just let go of, where the archive
+/// cannot be replaced while it is still in use.
+pub fn update_entry(update: edit::Update, open: Option<std::sync::Weak<PakReader>>) -> Job {
+	let title = format!("updating {} in {}", update.origin.file_name(), update.origin.archive_name());
+	spawn(JobKind::Edit, title, None, move |progress| {
+		let origin = &update.origin;
+		let edited = std::fs::read(&origin.file).map_err(|e| format!("{}: {e}", origin.file.display()))?;
+		let edited_crc = edit::crc(&edited);
+		let data = origin.encode(edited)?;
+		let deadline = Instant::now() + std::time::Duration::from_secs(5);
+		while open.as_ref().is_some_and(|reader| reader.strong_count() != 0) && Instant::now() < deadline {
+			thread::sleep(std::time::Duration::from_millis(20));
+		}
+		let stored = ops::replace_entry(&origin.archive, origin.index, &origin.name, update.stored, data, &progress)
+			.map_err(|e| format!("{}: {e}", origin.archive.display()))?;
+		*update.written.lock().unwrap() = Some(edit::Written {
+			stored,
+			edited: edited_crc,
+		});
+		Ok(format!("{} updated in {}", origin.file_name(), origin.archive_name()))
 	})
 }
 

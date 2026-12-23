@@ -48,6 +48,9 @@ the same way. The game ignores it.
 
 <img src="assets/screenshots/pack-light.png" width="820" alt="The Pack screen in the light theme">
 
+For a small change there is no need to unpack anything: right-click a file in Browse, choose **Edit**, change it
+and save. Aion Pak then offers to write it back into the archive, and keeps the archive as it was as `.pak.bak`.
+
 To find where something is defined, open **Search**, choose the client folder and type the text. Every line that
 has it is listed by archive and file; click one to see the file in Browse, or right-click it to open the file in
 your editor.

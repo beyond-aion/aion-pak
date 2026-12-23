@@ -8,6 +8,7 @@ mod compare_view;
 #[cfg(target_os = "linux")]
 mod desktop;
 mod dialog;
+mod edit;
 mod folder;
 mod forms;
 mod icons;

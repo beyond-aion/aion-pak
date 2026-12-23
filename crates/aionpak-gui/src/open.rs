@@ -83,7 +83,7 @@ pub fn launch(reader: &PakReader, entry: &Entry, name: &str, mode: Mode) -> Resu
 		}
 	};
 
-	let path = temp_path(name, &suffix);
+	let path = temp_path("aionpak-preview", name, &suffix);
 	std::fs::write(&path, &data).map_err(|e| format!("{}: {e}", path.display()))?;
 	shell_open(&path)?;
 	Ok(path)
@@ -97,7 +97,7 @@ fn extension(name: &str) -> String {
 }
 
 /// A name the file system accepts, unique per entry name so two `index.xml` do not overwrite each other.
-fn temp_path(name: &str, suffix: &str) -> PathBuf {
+fn temp_path(folder: &str, name: &str, suffix: &str) -> PathBuf {
 	let base = name.rsplit(['/', '\\']).next().unwrap_or("entry");
 	let stem = base.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(base);
 	let stem: String = stem
@@ -120,14 +120,21 @@ fn temp_path(name: &str, suffix: &str) -> PathBuf {
 	}
 
 	let dir = std::env::temp_dir()
-		.join("aionpak-preview")
+		.join(folder)
 		.join(std::process::id().to_string());
 	let _ = std::fs::create_dir_all(&dir);
 	dir.join(format!("{stem}-{hash:08x}.{suffix}"))
 }
 
+/// Where an entry being edited is written: apart from the previews, which are written anew each time, and apart from
+/// the same name in another archive.
+pub fn edit_path(archive: &Path, name: &str) -> PathBuf {
+	let suffix = Some(extension(name)).filter(|e| !e.is_empty()).unwrap_or_else(|| "txt".to_owned());
+	temp_path("aionpak-edit", &format!("{}/{name}", archive.display()), &suffix)
+}
+
 #[cfg(windows)]
-fn shell_open(path: &Path) -> Result<(), String> {
+pub fn shell_open(path: &Path) -> Result<(), String> {
 	use std::os::windows::ffi::OsStrExt;
 	use windows_sys::Win32::UI::Shell::ShellExecuteW;
 	use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -158,7 +165,7 @@ fn shell_open(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn shell_open(path: &Path) -> Result<(), String> {
+pub fn shell_open(path: &Path) -> Result<(), String> {
 	Command::new("open")
 		.arg(path)
 		.spawn()
@@ -167,7 +174,7 @@ fn shell_open(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
-fn shell_open(path: &Path) -> Result<(), String> {
+pub fn shell_open(path: &Path) -> Result<(), String> {
 	Command::new("xdg-open")
 		.arg(path)
 		.spawn()
@@ -181,8 +188,8 @@ mod tests {
 
 	#[test]
 	fn temp_paths_are_unique_and_plain() {
-		let a = temp_path("Data/Items/Items.pak", "xml");
-		let b = temp_path("Data/Other/Items.pak", "xml");
+		let a = temp_path("aionpak-preview", "Data/Items/Items.pak", "xml");
+		let b = temp_path("aionpak-preview", "Data/Other/Items.pak", "xml");
 		assert_ne!(a, b);
 		assert_eq!(a.extension().unwrap(), "xml");
 		let name = a.file_name().unwrap().to_string_lossy().into_owned();

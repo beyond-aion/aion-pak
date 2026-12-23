@@ -388,6 +388,62 @@ pub(crate) fn write_archive(
 	}
 }
 
+/// Replaces the contents of one entry; the others keep their stored data, order and times. `crc` is the checksum the
+/// entry had when it was read, so a change made to the archive since is not undone. The archive as it was before its
+/// first edit stays beside it as `<name>.pak.bak`. Returns the entry's new checksum.
+pub fn replace_entry(
+	path: &Path,
+	index: usize,
+	name: &str,
+	crc: u32,
+	data: Vec<u8>,
+	progress: &Progress,
+) -> Result<u32> {
+	let new_crc = crc32fast::hash(&data);
+	let flavor = PakReader::open(path)?.flavor();
+	let mut backup = path.as_os_str().to_owned();
+	backup.push(".bak");
+	let backup = PathBuf::from(backup);
+	write_archive(path, flavor, |writer| {
+		// Opened in here, so the archive is closed again before the result replaces it.
+		let reader = PakReader::open(path)?;
+		let entries = reader.entries();
+		if !entries.get(index).is_some_and(|e| e.name_lossy() == name && e.crc == crc) {
+			return Err(Error::Format(format!("{name} has changed in the archive since it was opened for editing")));
+		}
+		let new = Prepared::compress(data, &mut Codec::new(9), name)?;
+		progress.add_total(entries.len() as u64, entries.iter().map(|e| u64::from(e.compressed_size)).sum());
+		for (i, e) in entries.iter().enumerate() {
+			if progress.cancelled() {
+				return Err(Error::Cancelled);
+			}
+			let copied;
+			let (p, time) = if i == index {
+				(&new, crate::pak::dos_now())
+			} else {
+				copied = Prepared::copy(&reader, e)?;
+				(&copied, e.time)
+			};
+			writer.add(&WriteEntry {
+				name: &e.name,
+				method: p.method,
+				crc: p.crc,
+				size: p.size,
+				prefix: p.head.as_slice(),
+				data: &p.data,
+				time,
+			})?;
+			progress.advance(1, u64::from(e.compressed_size));
+		}
+		// A second name for the old file costs nothing: the new one takes the first name, not its data.
+		if !backup.exists() && fs::hard_link(path, &backup).is_err() {
+			fs::copy(path, &backup)?;
+		}
+		Ok(())
+	})?;
+	Ok(new_crc)
+}
+
 /// Entries of the archive a folder was extracted from, by name; names it holds twice are left out.
 struct Original<'a> {
 	reader: &'a PakReader,
@@ -804,6 +860,56 @@ pub fn convert(input: &Path, out: Option<&Path>, mode: Convert, progress: &Progr
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn replacing_an_entry_leaves_the_others_as_they_were() {
+		let dir = std::env::temp_dir().join(format!("aionpak-replace-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("test.pak");
+		let progress = Progress::default();
+		let files: [(&str, &[u8]); 3] = [("a.txt", b"first"), ("b/c.txt", b"second"), ("d.txt", b"third")];
+		write_archive(&path, Flavor::Aion, |w| {
+			for (name, data) in files {
+				let p = Prepared::compress(data.to_vec(), &mut Codec::new(1), name)?;
+				w.add(&WriteEntry {
+					name: name.as_bytes(),
+					method: p.method,
+					crc: p.crc,
+					size: p.size,
+					prefix: p.head.as_slice(),
+					data: &p.data,
+					time: DosTime::default(),
+				})?;
+			}
+			Ok(())
+		})
+		.unwrap();
+		let original = fs::read(&path).unwrap();
+
+		let old = crc32fast::hash(b"second");
+		let text = b"changed ".repeat(50);
+		let new = replace_entry(&path, 1, "b/c.txt", old, text.clone(), &progress).unwrap();
+		assert_eq!(new, crc32fast::hash(&text));
+		// The checksum it was opened with is no longer there.
+		assert!(replace_entry(&path, 1, "b/c.txt", old, b"lost".to_vec(), &progress).is_err());
+		replace_entry(&path, 1, "b/c.txt", new, b"again".to_vec(), &progress).unwrap();
+
+		let reader = PakReader::open(&path).unwrap();
+		assert_eq!(reader.flavor(), Flavor::Aion);
+		let mut codec = Codec::new(0);
+		let read: Vec<_> = reader
+			.entries()
+			.iter()
+			.map(|e| (e.name_lossy().into_owned(), reader.read(e, &mut codec).unwrap()))
+			.collect();
+		let expected = [("a.txt", &b"first"[..]), ("b/c.txt", b"again"), ("d.txt", b"third")];
+		assert_eq!(read, expected.map(|(name, data)| (name.to_owned(), data.to_vec())));
+		drop(reader);
+		assert_eq!(fs::read(dir.join("test.pak.bak")).unwrap(), original);
+		assert!(!dir.join("test.pak.tmp").exists());
+		fs::remove_dir_all(&dir).unwrap();
+	}
 
 	#[test]
 	fn decrypts_code_page_text_as_its_bytes() {

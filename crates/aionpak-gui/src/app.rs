@@ -1,6 +1,7 @@
 //! The shell: title bar, section rail, content and the status bar at the bottom.
 
 mod contents;
+mod edit_dialog;
 mod extract_dialog;
 #[cfg(test)]
 mod responsive_tests;
@@ -9,6 +10,7 @@ use crate::browse::{self, Archive};
 use crate::clock;
 use crate::compare_view;
 use crate::dialog;
+use crate::edit;
 use crate::folder::{self, FolderAction, FolderView};
 use crate::forms;
 use crate::icons::{self, Glyph};
@@ -166,6 +168,8 @@ enum RowKey {
 /// What a row asks for besides being selected.
 enum TableAction {
 	Open(usize, open::Mode),
+	/// Open in an editor and offer to write it back once saved.
+	Edit(usize),
 	/// Sort by this column; again on the same one turns the order round.
 	Sort(Col),
 	Enter(String),
@@ -245,6 +249,11 @@ pub struct Shell {
 	/// A move or resize of the window was handed to the system: the button is released while the system holds the
 	/// pointer, so the app never hears of it (KDE) and would treat the pointer as still down, with no hover anywhere.
 	handed_drag: bool,
+	edits: edit::Edits,
+	/// Browse closed the archive for an update and has to open it again.
+	reopen_edited: bool,
+	/// What to go back to once an updated archive has loaded again: the screen and the filter.
+	reload: Option<(Section, String)>,
 	settings: Settings,
 	writes: crate::worker::Latest,
 	launcher: open::Launcher,
@@ -335,6 +344,9 @@ impl Shell {
 		crate::audio::set_volume(settings.volume);
 		let mut shell = Shell {
 			handed_drag: false,
+			edits: edit::Edits::default(),
+			reopen_edited: false,
+			reload: None,
 			wants_out: None,
 			extract_bar: forms::ExtractBar::new(settings.out.clone()),
 			settings,
@@ -516,6 +528,7 @@ impl Shell {
 	fn open_archive(&mut self, ctx: &egui::Context, path: PathBuf, reveal: Option<String>) {
 		crate::last_browse(&path, None);
 		self.stop_form_scan();
+		self.reload = None;
 		let (sender, receiver) = std::sync::mpsc::channel();
 		let worker_ctx = ctx.clone();
 		let worker_path = path.clone();
@@ -647,6 +660,12 @@ impl Shell {
 				let entry = &reader.entries()[index];
 				open::launch(&reader, entry, &entry.name_lossy(), mode)
 			});
+		}
+	}
+
+	fn edit_entry(&mut self, ctx: &egui::Context, index: usize) {
+		if let Some(archive) = &self.archive {
+			self.edits.open(ctx, &self.launcher, Arc::clone(&archive.reader), index);
 		}
 	}
 
@@ -794,6 +813,11 @@ impl Shell {
 		if let Some(folder) = &mut self.folder {
 			folder.poll(ctx);
 		}
+		self.edits.poll();
+		if self.edits.active() {
+			// Nothing else wakes the window when an editor saves.
+			ctx.request_repaint_after(edit::POLL);
+		}
 		let mut loaded = None;
 		if let Some(loading) = &self.loading {
 			match loading.receiver.try_recv() {
@@ -807,6 +831,7 @@ impl Shell {
 		if let Some(result) = loaded
 			&& let Some(Loading { path, reveal, .. }) = self.loading.take()
 		{
+			let back = self.reload.take();
 			match result {
 				Ok(mut archive) => {
 					self.close_archive();
@@ -823,6 +848,11 @@ impl Shell {
 						&& let Some(index) = self.archive.as_ref().and_then(|a| a.rows.iter().position(|row| row.name == entry))
 					{
 						self.reveal_entry(index);
+						if let Some((section, filter)) = back {
+							self.section = section;
+							self.filter = filter;
+							self.refilter();
+						}
 					}
 					self.log_line(false, format!("opened {}", opened.display()));
 					// An archive opened from a folder belongs to that folder; one opened on its own goes to the list.
@@ -901,6 +931,10 @@ impl Shell {
 			match kind {
 				JobKind::Verify => self.verify_report = std::mem::take(&mut self.job_problems),
 				JobKind::Compare => self.compare_view.take_result(),
+				JobKind::Edit => {
+					let error = failed.then(|| self.job.as_ref().map(|job| job.summary.clone()).unwrap_or_default());
+					self.edit_saved(ctx, error);
+				}
 				_ => {}
 			}
 		}
@@ -1637,6 +1671,7 @@ impl Shell {
 		}
 		match table_action {
 			Some(TableAction::Open(index, mode)) => self.open_entry(index, mode),
+			Some(TableAction::Edit(index)) => self.edit_entry(ui.ctx(), index),
 			Some(TableAction::Enter(key)) => {
 				self.set_folder(key);
 				return;
@@ -2560,7 +2595,7 @@ impl eframe::App for Shell {
 
 		self.poll(ui.ctx());
 		self.save_volume(ui.ctx());
-		if self.extract_dialog.is_none() {
+		if self.extract_dialog.is_none() && !self.edit_dialog_open() {
 			self.accept_drops(ui.ctx());
 			self.shortcuts(ui.ctx());
 		}
@@ -2601,6 +2636,7 @@ impl eframe::App for Shell {
 			});
 
 		self.show_extract_dialog(ui.ctx(), &pal);
+		self.show_edit_dialog(ui.ctx(), &pal);
 		drop_overlay(ui, self.section);
 		self.handed_drag |= resize_handles(ui);
 		window_border(ui);
@@ -3401,6 +3437,7 @@ const WINDOW_HELP: [(&str, &str); 10] = [
 		 The preview filter stays as you move between archives. Click a result to go to that file. \
 		 Extract takes everything, what the filter shows, or the selection (Ctrl+click, Shift+click, \
 		 Ctrl+A). Double-click a file to open it in the program your system uses for it, or right-click for more. \
+		 Edit in that menu writes the file back into the archive once you save it. \
 		 The preview pane, beside the table or under it in a narrow window, shows the selected file (picture, \
 		 text, sound, model or font) with its details and first bytes; closed, it leaves a strip that opens it \
 		 again.",
@@ -3931,6 +3968,16 @@ fn table(ui: &mut egui::Ui, view: &TableView, pick: &mut Option<Pick>, action: &
 							*action = Some(TableAction::Open(index, preferred_mode(archive, index)));
 						}
 						response.container_context_menu(|ui| {
+							ui.set_min_width(200.0);
+							if !open::is_executable(&archive.rows[index].name)
+								&& ui
+									.button("Edit")
+									.on_hover_text("Open it in its program; once saved there, it can go back into the archive")
+									.clicked()
+							{
+								*action = Some(TableAction::Edit(index));
+								ui.close();
+							}
 							if let Some(mode) = entry_menu(ui, &archive.rows[index].name, archive.form(index).needs_decode()) {
 								*action = Some(TableAction::Open(index, mode));
 							}
