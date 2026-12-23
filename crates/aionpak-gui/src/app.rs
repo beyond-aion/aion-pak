@@ -10,6 +10,7 @@ use crate::browse::{self, Archive};
 use crate::clock;
 use crate::compare_view;
 use crate::dialog;
+use crate::dnd;
 use crate::edit;
 use crate::folder::{self, FolderAction, FolderView};
 use crate::forms;
@@ -170,6 +171,8 @@ enum TableAction {
 	Open(usize, open::Mode),
 	/// Open in an editor and offer to write it back once saved.
 	Edit(usize),
+	/// The row at this position is being dragged out of the table.
+	Drag(usize),
 	/// Sort by this column; again on the same one turns the order round.
 	Sort(Col),
 	Enter(String),
@@ -249,6 +252,12 @@ pub struct Shell {
 	/// A move or resize of the window was handed to the system: the button is released while the system holds the
 	/// pointer, so the app never hears of it (KDE) and would treat the pointer as still down, with no hover anywhere.
 	handed_drag: bool,
+	/// The same for a drag of files out of the window.
+	dragged_out: bool,
+	/// Drags files out of the window; `None` where the system offers no way.
+	dnd: Option<dnd::Bridge>,
+	/// Files are held over the window, as far as `dnd` has told.
+	dnd_hover: bool,
 	edits: edit::Edits,
 	/// Browse closed the archive for an update and has to open it again.
 	reopen_edited: bool,
@@ -344,6 +353,9 @@ impl Shell {
 		crate::audio::set_volume(settings.volume);
 		let mut shell = Shell {
 			handed_drag: false,
+			dragged_out: false,
+			dnd: None,
+			dnd_hover: false,
 			edits: edit::Edits::default(),
 			reopen_edited: false,
 			reload: None,
@@ -408,6 +420,11 @@ impl Shell {
 		#[cfg(debug_assertions)]
 		shell.debug_setup(ctx);
 		shell
+	}
+
+	pub fn with_dnd(mut self, dnd: Option<dnd::Bridge>) -> Self {
+		self.dnd = dnd;
+		self
 	}
 
 	/// Debug builds only: start on a given screen, so screenshots of every screen can be taken without input.
@@ -669,6 +686,67 @@ impl Shell {
 		}
 	}
 
+	/// Drags the row at `position` out of the window, or the whole selection when the row is part of it.
+	fn drag_out(&mut self, position: usize) {
+		let (Some(bridge), Some(archive)) = (&self.dnd, &self.archive) else {
+			return;
+		};
+		let Some(key) = self.items.get(position).and_then(Item::key) else {
+			return;
+		};
+		let keys: Vec<&RowKey> =
+			if self.selection.contains(&key) { self.selection.iter().collect() } else { vec![&key] };
+		let entries = archive.reader.entries();
+		let (mut items, mut taken, mut seen) = (Vec::new(), HashSet::new(), HashSet::new());
+		// Folders sort first, so a file selected along with its folder stays inside it.
+		for key in keys {
+			let (skip, indices) = match key {
+				RowKey::Folder(folder) => {
+					(folder.matches('/').count().saturating_sub(1), browse::under(&archive.rows, folder).collect())
+				}
+				RowKey::Entry(index) => (archive.rows[*index].path.matches('/').count(), vec![*index]),
+			};
+			for index in indices {
+				if seen.insert(index) {
+					dnd::add(&mut items, &mut taken, index, &entries[index].name, skip);
+				}
+			}
+		}
+		if items.is_empty() {
+			return;
+		}
+		let result = bridge.start(dnd::Selection {
+			reader: Arc::clone(&archive.reader),
+			items,
+			decode: self.extract_bar.encoding(),
+		});
+		self.handed_drag = true;
+		self.dragged_out = true;
+		if let Err(error) = result {
+			self.log_line(true, format!("drag: {error}"));
+		}
+	}
+
+	fn poll_dnd(&mut self, ctx: &egui::Context) {
+		let events = self.dnd.as_mut().map(dnd::Bridge::poll).unwrap_or_default();
+		for event in events {
+			match event {
+				dnd::Event::Hover(over) => {
+					self.dnd_hover = over;
+					ctx.request_repaint();
+				}
+				dnd::Event::Dropped(paths) => {
+					if self.extract_dialog.is_none() && !self.edit_dialog_open() {
+						self.take_dropped(ctx, paths);
+					}
+				}
+				dnd::Event::Failed(error) => {
+					self.log_line(true, format!("drag: {error}"));
+				}
+			}
+		}
+	}
+
 	fn start_verify(&mut self) {
 		let deep = self.verify_form.deep;
 		let Some(path) = self.verify_form.source.clone() else {
@@ -813,6 +891,7 @@ impl Shell {
 		if let Some(folder) = &mut self.folder {
 			folder.poll(ctx);
 		}
+		self.poll_dnd(ctx);
 		self.edits.poll();
 		if self.edits.active() {
 			// Nothing else wakes the window when an editor saves.
@@ -1624,6 +1703,7 @@ impl Shell {
 						searching,
 						sort: self.sort,
 						scroll_to,
+						draggable: self.dnd.is_some(),
 					};
 					table(ui, &view, &mut pick, &mut table_action);
 					// The card fills its place even when the rows end early; otherwise its fill stops under the last
@@ -1672,6 +1752,7 @@ impl Shell {
 		match table_action {
 			Some(TableAction::Open(index, mode)) => self.open_entry(index, mode),
 			Some(TableAction::Edit(index)) => self.edit_entry(ui.ctx(), index),
+			Some(TableAction::Drag(position)) => self.drag_out(position),
 			Some(TableAction::Enter(key)) => {
 				self.set_folder(key);
 				return;
@@ -2569,6 +2650,9 @@ impl eframe::App for Shell {
 	}
 
 	fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+		if self.dnd_hover {
+			raw_input.hovered_files.push(egui::HoveredFile::default());
+		}
 		if !std::mem::take(&mut self.handed_drag) {
 			return;
 		}
@@ -2579,6 +2663,10 @@ impl eframe::App for Shell {
 			pressed: false,
 			modifiers: ctx.input(|i| i.modifiers),
 		});
+		// The pointer left with the drag; its last place would keep a row lit.
+		if std::mem::take(&mut self.dragged_out) {
+			raw_input.events.push(egui::Event::PointerGone);
+		}
 	}
 
 	fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3437,7 +3525,8 @@ const WINDOW_HELP: [(&str, &str); 10] = [
 		 The preview filter stays as you move between archives. Click a result to go to that file. \
 		 Extract takes everything, what the filter shows, or the selection (Ctrl+click, Shift+click, \
 		 Ctrl+A). Double-click a file to open it in the program your system uses for it, or right-click for more. \
-		 Edit in that menu writes the file back into the archive once you save it. \
+		 Edit in that menu writes the file back into the archive once you save it. Drag files or folders out of \
+		 the table to extract them where you drop them. \
 		 The preview pane, beside the table or under it in a narrow window, shows the selected file (picture, \
 		 text, sound, model or font) with its details and first bytes; closed, it leaves a strip that opens it \
 		 again.",
@@ -3508,6 +3597,7 @@ const KEYS: &[(&str, &str)] = &[
 	("Enter", "open the selected folder or file"),
 	("Backspace", "one folder up"),
 	("Click a folder", "go into it"),
+	("Drag a row", "extract it, or the selection it is part of, where it is dropped"),
 	("Double-click a file", "open it in its program, or look inside an archive"),
 ];
 
@@ -3780,6 +3870,8 @@ struct TableView<'a> {
 	searching: bool,
 	sort: Option<(Col, bool)>,
 	scroll_to: Option<(usize, Option<Align>)>,
+	/// Rows can be dragged into other programs.
+	draggable: bool,
 }
 
 /// Sorts folders among themselves and files among themselves, folders first, the way up staying on top. Ties keep
@@ -3861,7 +3953,7 @@ fn table(ui: &mut egui::Ui, view: &TableView, pick: &mut Option<Pick>, action: &
 	let cols = visible_columns(ui.available_width() - 10.0);
 	let mut builder = TableBuilder::new(ui)
 		.striped(true)
-		.sense(Sense::click())
+		.sense(if view.draggable { Sense::click_and_drag() } else { Sense::click() })
 		.min_scrolled_height(body_height)
 		.max_scroll_height(body_height)
 		.cell_layout(Layout::left_to_right(Align::Center));
@@ -3922,6 +4014,9 @@ fn table(ui: &mut egui::Ui, view: &TableView, pick: &mut Option<Pick>, action: &
 				let mut response = row.response();
 				if let Some(name) = name {
 					response = response.union(name);
+				}
+				if view.draggable && key.is_some() && response.drag_started_by(egui::PointerButton::Primary) {
+					*action = Some(TableAction::Drag(position));
 				}
 				match item {
 					// The way up is not something to select: a click takes it.

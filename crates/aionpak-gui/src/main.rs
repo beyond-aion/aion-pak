@@ -8,6 +8,7 @@ mod compare_view;
 #[cfg(target_os = "linux")]
 mod desktop;
 mod dialog;
+mod dnd;
 mod edit;
 mod folder;
 mod forms;
@@ -210,6 +211,6 @@ fn run(path: Option<PathBuf>, renderer: eframe::Renderer) -> eframe::Result {
 	eframe::run_native(
 		"aionpak",
 		options,
-		Box::new(move |cc| Ok(Box::new(app::Shell::new(&cc.egui_ctx, settings, path)))),
+		Box::new(move |cc| Ok(Box::new(app::Shell::new(&cc.egui_ctx, settings, path).with_dnd(dnd::Bridge::new(cc))))),
 	)
 }

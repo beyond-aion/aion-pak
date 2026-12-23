@@ -50,6 +50,8 @@ the same way. The game ignores it.
 
 For a small change there is no need to unpack anything: right-click a file in Browse, choose **Edit**, change it
 and save. Aion Pak then offers to write it back into the archive, and keeps the archive as it was as `.pak.bak`.
+You can also drag files and folders from Browse straight into a folder or onto the desktop (on Linux, in a Wayland
+session).
 
 To find where something is defined, open **Search**, choose the client folder and type the text. Every line that
 has it is listed by archive and file; click one to see the file in Browse, or right-click it to open the file in
