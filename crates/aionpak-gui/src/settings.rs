@@ -45,7 +45,11 @@ impl Default for Settings {
 	}
 }
 
+/// Where the settings are kept. The tests have no such file: one that saves would overwrite the user's own.
 pub fn file() -> Option<PathBuf> {
+	if cfg!(test) {
+		return None;
+	}
 	let base = if cfg!(windows) {
 		std::env::var_os("APPDATA").map(PathBuf::from)
 	} else {
