@@ -165,6 +165,15 @@ impl FolderView {
 		self.paks_below.get().copied()
 	}
 
+	/// An edit was written into this archive: its row shows the new size.
+	pub fn archive_changed(&mut self, archive: &Path) {
+		if let Some(row) = self.rows.iter_mut().find(|row| self.root.join(&row.path) == archive)
+			&& let Ok(meta) = std::fs::metadata(archive)
+		{
+			row.size = meta.len();
+		}
+	}
+
 	fn rescan(&mut self, ctx: &egui::Context) {
 		self.rows.clear();
 		self.select_after_listing = false;

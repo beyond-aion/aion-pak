@@ -4,7 +4,7 @@ use super::{EntryChoice, close_button, entry_menu, files, kind_color};
 use crate::browse;
 use crate::folder::FolderView;
 use crate::icons;
-use crate::open;
+use crate::{edit, open};
 use crate::theme::{self, Palette};
 use crate::units::human_bytes;
 use aionpak_commons::pak::PakReader;
@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 pub(super) enum Action {
 	Show(PathBuf, String),
-	Open(usize, open::Mode),
+	Open(usize, EntryChoice),
 }
 
 #[derive(Clone)]
@@ -136,16 +136,29 @@ impl Contents {
 		false
 	}
 
-	pub(super) fn launch(&self, launcher: &open::Launcher, index: usize, mode: open::Mode) -> Result<(), String> {
+	pub(super) fn launch(
+		&self,
+		ctx: &egui::Context,
+		launcher: &open::Launcher,
+		edits: &edit::Edits,
+		index: usize,
+		choice: EntryChoice,
+	) -> Result<(), String> {
 		let Some((path, Ok(dir))) = &self.ready else {
 			return Err("The archive is no longer selected.".into());
 		};
 		let file = dir.files[index].clone();
 		let path = path.clone();
-		launcher.submit(move || {
-			let reader = file.reader(&path)?;
-			open::launch(&reader, &reader.entries()[file.index], &file.name, mode)
-		});
+		match choice {
+			EntryChoice::Open => {
+				let archive = path.clone();
+				edits.open(ctx, launcher, &archive, move || Ok((Arc::new(file.reader(&path)?), file.index)));
+			}
+			EntryChoice::Stored => launcher.submit(move || {
+				let reader = file.reader(&path)?;
+				open::launch(&reader, &reader.entries()[file.index], &file.name)
+			}),
+		}
 		Ok(())
 	}
 
@@ -269,8 +282,8 @@ impl Contents {
 						ui.label("Checking format…");
 						return;
 					};
-					if let Some(EntryChoice::Open(mode)) = entry_menu(ui, &file.name, decode, false) {
-						picked = Some(Action::Open(index, mode));
+					if let Some(choice) = entry_menu(ui, &file.name, decode) {
+						picked = Some(Action::Open(index, choice));
 					}
 				});
 			}

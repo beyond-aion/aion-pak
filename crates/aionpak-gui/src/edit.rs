@@ -75,6 +75,17 @@ struct Session {
 	fresh: Option<State>,
 	/// The contents that are in the archive already. `None` asks again after the next save whatever it holds.
 	content: Option<u32>,
+	/// The edit was thrown away: opened again, the file is written anew from the archive. It is still looked at
+	/// until then, for the editor may have it open and save it once more.
+	discarded: bool,
+}
+
+/// An entry opened before, as the opening thread needs it.
+struct Known {
+	file: PathBuf,
+	index: usize,
+	name: String,
+	stored: u32,
 }
 
 struct Saving {
@@ -116,30 +127,46 @@ impl Default for Edits {
 }
 
 impl Edits {
-	/// Opens the entry in the system's program. One that is being edited already opens as it was left there.
-	pub fn open(&self, ctx: &egui::Context, launcher: &open::Launcher, reader: Arc<PakReader>, index: usize) {
-		let crc = reader.entries()[index].crc;
-		let name = reader.entries()[index].name_lossy().into_owned();
-		let known = self.sessions.iter().find(|s| {
-			s.origin.index == index && s.origin.name == name && s.origin.archive == reader.path() && s.stored == crc
-		});
-		if let Some(session) = known
-			&& session.origin.file.is_file()
-		{
-			let file = session.origin.file.clone();
-			launcher.submit(move || open::shell_open(&file).map(|()| file));
-			return;
-		}
+	/// Opens an entry of `archive` in the system's program and watches the file from then on. One that was edited
+	/// already opens as it was left. `find` runs off the window's thread and says which entry it is.
+	pub fn open(
+		&self,
+		ctx: &egui::Context,
+		launcher: &open::Launcher,
+		archive: &Path,
+		find: impl FnOnce() -> Result<(Arc<PakReader>, usize), String> + Send + 'static,
+	) {
+		let known = self.known(archive);
 		let (send, ctx) = (self.send.clone(), ctx.clone());
 		launcher.submit(move || {
-			let session = begin(&reader, index, name)?;
-			let file = session.origin.file.clone();
-			// Known before the editor starts, so no save is missed.
-			let _ = send.send(session);
-			ctx.request_repaint();
+			let (reader, index) = find()?;
+			let file = match left_there(&known, &reader, index) {
+				Some(file) => file,
+				None => {
+					let session = begin(&reader, index)?;
+					let file = session.origin.file.clone();
+					// Known before the editor starts, so no save is missed.
+					let _ = send.send(session);
+					ctx.request_repaint();
+					file
+				}
+			};
 			open::shell_open(&file)?;
 			Ok(file)
 		});
+	}
+
+	fn known(&self, archive: &Path) -> Vec<Known> {
+		self.sessions
+			.iter()
+			.filter(|s| !s.discarded && s.origin.archive == archive)
+			.map(|s| Known {
+				file: s.origin.file.clone(),
+				index: s.origin.index,
+				name: s.origin.name.clone(),
+				stored: s.stored,
+			})
+			.collect()
 	}
 
 	pub fn active(&self) -> bool {
@@ -171,13 +198,23 @@ impl Edits {
 	pub fn decline(&mut self) {
 		if let Some(index) = self.asking.take() {
 			self.sessions[index].content = None;
+			self.sessions[index].discarded = false;
+		}
+	}
+
+	/// Throws the edit away: the archive stays as it is, and the file comes from it again when opened next.
+	pub fn discard(&mut self) {
+		if let Some(index) = self.asking.take() {
+			self.sessions[index].content = None;
+			self.sessions[index].discarded = true;
 		}
 	}
 
 	/// The answer was yes: what the job needs to write the file into its archive.
 	pub fn accept(&mut self) -> Option<Update> {
 		let index = self.asking.take()?;
-		let session = &self.sessions[index];
+		let session = &mut self.sessions[index];
+		session.discarded = false;
 		let written = Arc::default();
 		self.saving = Some(Saving {
 			session: index,
@@ -241,13 +278,23 @@ pub fn crc(data: &[u8]) -> u32 {
 	crc.sum()
 }
 
+/// The file an entry was edited in before, unless the archive holds something else by now.
+fn left_there(known: &[Known], reader: &PakReader, index: usize) -> Option<PathBuf> {
+	let entry = &reader.entries()[index];
+	known
+		.iter()
+		.find(|k| k.index == index && k.stored == entry.crc && k.name == entry.name_lossy() && k.file.is_file())
+		.map(|k| k.file.clone())
+}
+
 /// Writes the entry to a temporary file, XML and HTML as UTF-8 text.
-fn begin(reader: &PakReader, index: usize, name: String) -> Result<Session, String> {
+fn begin(reader: &PakReader, index: usize) -> Result<Session, String> {
+	let name = reader.entries()[index].name_lossy().into_owned();
 	if open::is_executable(&name) {
 		return Err(format!("{name}: refusing to launch an executable from an archive"));
 	}
 	let entry = &reader.entries()[index];
-	let data = reader.read(entry, &mut Codec::new(0)).map_err(|e| e.to_string())?;
+	let data = reader.read(entry, &mut Codec::new(0)).map_err(|e| format!("{name}: {e}"))?;
 	let (data, form, utf8) = if xml::is_xml_name(&name) {
 		let decoded = xml::decode(&data, &name, Encoding::Utf8).map_err(|e| format!("{name}: {e}"))?;
 		(decoded.text, Some(decoded.form), decoded.utf8)
@@ -272,6 +319,7 @@ fn begin(reader: &PakReader, index: usize, name: String) -> Result<Session, Stri
 		seen,
 		fresh: None,
 		content: Some(crc(&data)),
+		discarded: false,
 	})
 }
 
@@ -303,7 +351,7 @@ mod tests {
 		let compiled = xml::encode(text, Form::Compiled, "items.xml").unwrap().data;
 		let path = archive("xml", "a/items.xml", &compiled);
 		let reader = PakReader::open(&path).unwrap();
-		let session = begin(&reader, 0, "a/items.xml".into()).unwrap();
+		let session = begin(&reader, 0).unwrap();
 		let opened = std::fs::read_to_string(&session.origin.file).unwrap();
 		assert!(opened.contains("id=\"1\""), "{opened}");
 
@@ -319,10 +367,44 @@ mod tests {
 	}
 
 	#[test]
+	fn a_kept_edit_opens_as_left_and_a_discarded_one_from_the_archive() {
+		let path = archive("discard", "notes.txt", b"one");
+		let reader = PakReader::open(&path).unwrap();
+		let mut edits = Edits::default();
+		edits.sessions.push(begin(&reader, 0).unwrap());
+		let file = edits.sessions[0].origin.file.clone();
+		assert_eq!(left_there(&edits.known(&path), &reader, 0), Some(file.clone()));
+
+		std::fs::write(&file, b"two!").unwrap();
+		edits.asking = Some(0);
+		edits.decline();
+		assert_eq!(left_there(&edits.known(&path), &reader, 0), Some(file.clone()));
+
+		edits.asking = Some(0);
+		edits.discard();
+		assert_eq!(left_there(&edits.known(&path), &reader, 0), None);
+		// The editor still has it open: another save asks again.
+		std::fs::write(&file, b"three").unwrap();
+		assert!(!edits.sessions[0].saved());
+		assert!(edits.sessions[0].saved());
+
+		// Opened again, it is the archive's own, and takes the place of the discarded one.
+		edits.send.send(begin(&reader, 0).unwrap()).unwrap();
+		edits.poll();
+		assert_eq!(std::fs::read(&file).unwrap(), b"one");
+		assert_eq!((edits.sessions.len(), edits.sessions[0].discarded), (1, false));
+		assert!(!edits.sessions[0].saved());
+
+		std::fs::remove_file(&file).unwrap();
+		drop(reader);
+		std::fs::remove_file(path).unwrap();
+	}
+
+	#[test]
 	fn a_save_is_noticed_once_it_settles() {
 		let path = archive("poll", "notes.txt", b"one");
 		let reader = PakReader::open(&path).unwrap();
-		let mut session = begin(&reader, 0, "notes.txt".into()).unwrap();
+		let mut session = begin(&reader, 0).unwrap();
 		assert!(!session.saved());
 		std::fs::write(&session.origin.file, b"two!").unwrap();
 		assert!(!session.saved());

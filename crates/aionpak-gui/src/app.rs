@@ -168,9 +168,7 @@ enum RowKey {
 
 /// What a row asks for besides being selected.
 enum TableAction {
-	Open(usize, open::Mode),
-	/// Open in an editor and offer to write it back once saved.
-	Edit(usize),
+	Open(usize, EntryChoice),
 	/// The row at this position is being dragged out of the table.
 	Drag(usize),
 	/// Sort by this column; again on the same one turns the order round.
@@ -670,19 +668,16 @@ impl Shell {
 		self.preview.clear();
 	}
 
-	fn open_entry(&mut self, index: usize, mode: open::Mode) {
+	fn open_entry(&mut self, ctx: &egui::Context, index: usize, choice: EntryChoice) {
 		if let Some(archive) = &self.archive && index < archive.rows.len() {
 			let reader = Arc::clone(&archive.reader);
-			self.launcher.submit(move || {
-				let entry = &reader.entries()[index];
-				open::launch(&reader, entry, &entry.name_lossy(), mode)
-			});
-		}
-	}
-
-	fn edit_entry(&mut self, ctx: &egui::Context, index: usize) {
-		if let Some(archive) = &self.archive {
-			self.edits.open(ctx, &self.launcher, Arc::clone(&archive.reader), index);
+			match choice {
+				EntryChoice::Open => self.edits.open(ctx, &self.launcher, &archive.path, move || Ok((reader, index))),
+				EntryChoice::Stored => self.launcher.submit(move || {
+					let entry = &reader.entries()[index];
+					open::launch(&reader, entry, &entry.name_lossy())
+				}),
+			}
 		}
 	}
 
@@ -1628,12 +1623,7 @@ impl Shell {
 		if enter {
 			match self.focus.clone() {
 				Some(RowKey::Folder(key)) => self.set_folder(key),
-				Some(RowKey::Entry(index)) => {
-					if let Some(archive) = &self.archive {
-						let mode = preferred_mode(archive, index);
-						self.open_entry(index, mode);
-					}
-				}
+				Some(RowKey::Entry(index)) => self.open_entry(ui.ctx(), index, EntryChoice::Open),
 				None => {}
 			}
 		}
@@ -1750,8 +1740,7 @@ impl Shell {
 			return;
 		}
 		match table_action {
-			Some(TableAction::Open(index, mode)) => self.open_entry(index, mode),
-			Some(TableAction::Edit(index)) => self.edit_entry(ui.ctx(), index),
+			Some(TableAction::Open(index, choice)) => self.open_entry(ui.ctx(), index, choice),
 			Some(TableAction::Drag(position)) => self.drag_out(position),
 			Some(TableAction::Enter(key)) => {
 				self.set_folder(key);
@@ -1841,8 +1830,9 @@ impl Shell {
 					self.detail_tab = DetailTab::Preview;
 					*action = WorkspaceAction::OpenInFolder(path, Some(name));
 				}
-				Some(contents::Action::Open(index, mode)) => {
-					if let Err(error) = self.contents.launch(&self.launcher, index, mode) {
+				Some(contents::Action::Open(index, choice)) => {
+					let opened = self.contents.launch(ui.ctx(), &self.launcher, &self.edits, index, choice);
+					if let Err(error) = opened {
 						self.log_line(true, error);
 						self.log_open = true;
 					}
@@ -2442,23 +2432,22 @@ impl Shell {
 		}
 	}
 
-	/// Opens an entry of any archive in the system's program, as Open in Browse does: XML and HTML as readable
-	/// text, which is what a search finds in them, everything else as stored. The archive open in Browse is read
-	/// from its reader; another is opened for this.
-	fn launch_from(&mut self, path: &Path, name: &str) {
-		let mode = if aionpak_commons::xml::is_xml_name(name) { open::Mode::Text } else { open::Mode::Raw };
+	/// Opens an entry of any archive in the system's program, as Browse does, so an edit can go back from here too.
+	/// The archive open in Browse is read from its reader; another is opened for this.
+	fn launch_from(&mut self, ctx: &egui::Context, path: &Path, name: &str) {
 		let reader = self.archive.as_ref().filter(|a| a.path == path).map(|a| Arc::clone(&a.reader));
+		let archive = path;
 		let path = path.to_owned();
 		let name = name.to_owned();
-		self.launcher.submit(move || {
+		self.edits.open(ctx, &self.launcher, archive, move || {
 			let reader = match reader {
 				Some(reader) => reader,
 				None => Arc::new(aionpak_commons::pak::PakReader::open(&path).map_err(|e| format!("{}: {e}", path.display()))?),
 			};
-			let entry = reader.entries().iter()
-				.find(|entry| aionpak_commons::names::to_text(&entry.name) == name)
+			let index = reader.entries().iter()
+				.position(|entry| aionpak_commons::names::to_text(&entry.name) == name)
 				.ok_or_else(|| format!("{name}: no longer in {}", path.display()))?;
-			open::launch(&reader, entry, &name, mode)
+			Ok((reader, index))
 		});
 	}
 
@@ -2487,7 +2476,7 @@ impl Shell {
 		let running = self.job.as_ref().is_some_and(|job| job.kind == JobKind::Search && !job.finished);
 		let action = self.search_view.ui(ui, &pal, running);
 		if let Some(search_view::Action::Launch(open)) = &action {
-			self.launch_from(&open.archive, &open.entry);
+			self.launch_from(ui.ctx(), &open.archive, &open.entry);
 		}
 		if let Some(search_view::Action::Show(open)) = action {
 			let goto_id = egui::Id::unique(GOTO_LINE);
@@ -3522,8 +3511,8 @@ const WINDOW_HELP: [(&str, &str); 10] = [
 		"Open a .pak or a client folder. Click an archive to preview its files, or double-click to open it. \
 		 The preview filter stays as you move between archives. Click a result to go to that file. \
 		 Extract takes everything, what the filter shows, or the selection (Ctrl+click, Shift+click, \
-		 Ctrl+A). Double-click a file to open it in the program your system uses for it, or right-click for more. \
-		 Edit in that menu writes the file back into the archive once you save it. Drag files or folders out of \
+		 Ctrl+A). Double-click a file to open it in the program your system uses for it; once you save it there, \
+		 it can go back into the archive. Right-click for more. Drag files or folders out of \
 		 the table to extract them where you drop them. \
 		 The preview pane, beside the table or under it in a narrow window, shows the selected file (picture, \
 		 text, sound, model or font) with its details and first bytes; closed, it leaves a strip that opens it \
@@ -3596,7 +3585,7 @@ const KEYS: &[(&str, &str)] = &[
 	("Backspace", "one folder up"),
 	("Click a folder", "go into it"),
 	("Drag a row", "extract it, or the selection it is part of, where it is dropped"),
-	("Double-click a file", "open it in its program, or look inside an archive"),
+	("Double-click a file", "open or edit it in its program, or look inside an archive"),
 ];
 
 /// One command of the command line, shown collapsed in Help.
@@ -4058,13 +4047,11 @@ fn table(ui: &mut egui::Ui, view: &TableView, pick: &mut Option<Pick>, action: &
 							*pick = Some(Pick { index: position, ctrl, shift });
 						}
 						if response.double_clicked() {
-							*action = Some(TableAction::Open(index, preferred_mode(archive, index)));
+							*action = Some(TableAction::Open(index, EntryChoice::Open));
 						}
 						response.container_context_menu(|ui| {
-							match entry_menu(ui, &archive.rows[index].name, archive.form(index).needs_decode(), true) {
-								Some(EntryChoice::Open(mode)) => *action = Some(TableAction::Open(index, mode)),
-								Some(EntryChoice::Edit) => *action = Some(TableAction::Edit(index)),
-								None => {}
+							if let Some(choice) = entry_menu(ui, &archive.rows[index].name, archive.form(index).needs_decode()) {
+								*action = Some(TableAction::Open(index, choice));
 							}
 						});
 					}
@@ -4073,14 +4060,19 @@ fn table(ui: &mut egui::Ui, view: &TableView, pick: &mut Option<Pick>, action: &
 		});
 }
 
-/// What the context menu of a file asks for.
+/// The menu item that opens a file, the same wherever files are listed.
+pub(crate) const OPEN_EDIT: &str = "Open / Edit";
+pub(crate) const OPEN_EDIT_HINT: &str = "Opens in its program; once saved there, it can go back into the archive";
+
+/// How a file is opened.
 enum EntryChoice {
-	Open(open::Mode),
-	Edit,
+	/// To look at or edit: XML and HTML as text, and a save can go back into the archive.
+	Open,
+	/// The bytes as the archive stores them, only to look at.
+	Stored,
 }
 
-/// `editable` adds Edit, for the archive open in Browse: only there can the file go back in.
-fn entry_menu(ui: &mut egui::Ui, name: &str, needs_decode: bool, editable: bool) -> Option<EntryChoice> {
+fn entry_menu(ui: &mut egui::Ui, name: &str, needs_decode: bool) -> Option<EntryChoice> {
 	ui.set_min_width(200.0);
 	if open::is_executable(name) {
 		ui.label(
@@ -4089,22 +4081,18 @@ fn entry_menu(ui: &mut egui::Ui, name: &str, needs_decode: bool, editable: bool)
 				.color(theme::pal(ui.ctx()).warning),
 		);
 	} else {
-		if ui.button("Open").clicked() {
+		if ui.button(OPEN_EDIT).on_hover_text(OPEN_EDIT_HINT).clicked() {
 			ui.close();
-			return Some(EntryChoice::Open(open::Mode::Raw));
+			return Some(EntryChoice::Open);
 		}
-		if needs_decode && ui.button("Open as text").clicked() {
-			ui.close();
-			return Some(EntryChoice::Open(open::Mode::Text));
-		}
-		if editable
+		if needs_decode
 			&& ui
-				.button("Edit")
-				.on_hover_text("Open it in its program; once saved there, it can go back into the archive")
+				.button("Open as stored")
+				.on_hover_text("The bytes as the archive has them, not decoded; edits to it do not go back")
 				.clicked()
 		{
 			ui.close();
-			return Some(EntryChoice::Edit);
+			return Some(EntryChoice::Stored);
 		}
 	}
 	ui.separator();
@@ -4113,16 +4101,6 @@ fn entry_menu(ui: &mut egui::Ui, name: &str, needs_decode: bool, editable: bool)
 		ui.close();
 	}
 	None
-}
-
-/// Compiled and encrypted XML needs decoding before a text editor makes sense of it; everything else is
-/// opened as stored.
-fn preferred_mode(archive: &Archive, index: usize) -> open::Mode {
-	if archive.form(index).needs_decode() {
-		open::Mode::Text
-	} else {
-		open::Mode::Raw
-	}
 }
 
 /// Columns disappear from the right as the window narrows, so the table never needs a sideways scroll.

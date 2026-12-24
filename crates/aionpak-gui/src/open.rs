@@ -1,7 +1,6 @@
-//! Opening an entry in whatever program the system has for it.
+//! Opening an entry in whatever program the system has for it. `edit` opens it so that it can go back.
 
 use aionpak_commons::pak::{Codec, Entry, PakReader};
-use aionpak_commons::xml::{self, Encoding};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Command;
@@ -36,14 +35,6 @@ impl Launcher {
 	}
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-	/// The bytes exactly as the archive stores them.
-	Raw,
-	/// XML and HTML decoded into readable UTF-8 text.
-	Text,
-}
-
 /// Extensions the shell would run rather than show. An archive is not a trusted source.
 const EXECUTABLE: [&str; 11] = [
 	"exe", "dll", "com", "bat", "cmd", "ps1", "scr", "msi", "lnk", "vbs", "js",
@@ -53,8 +44,9 @@ pub fn is_executable(name: &str) -> bool {
 	EXECUTABLE.contains(&extension(name).as_str())
 }
 
-/// Writes the entry to a temporary file and hands it to the system. Returns the path it was written to.
-pub fn launch(reader: &PakReader, entry: &Entry, name: &str, mode: Mode) -> Result<PathBuf, String> {
+/// Writes the entry to a temporary file, the bytes exactly as the archive stores them, and hands it to the system.
+/// Returns the path it was written to.
+pub fn launch(reader: &PakReader, entry: &Entry, name: &str) -> Result<PathBuf, String> {
 	if is_executable(name) {
 		return Err(format!("{name}: refusing to launch an executable from an archive"));
 	}
@@ -63,25 +55,7 @@ pub fn launch(reader: &PakReader, entry: &Entry, name: &str, mode: Mode) -> Resu
 		.read(entry, &mut Codec::new(0))
 		.map_err(|e| format!("{name}: {e}"))?;
 
-	let (data, suffix) = match mode {
-		Mode::Text => {
-			let decoded = xml::decode(&data, name, Encoding::Utf8).map_err(|e| format!("{name}: {e}"))?;
-			let suffix = if extension == "html" || extension == "htm" {
-				"html"
-			} else {
-				"xml"
-			};
-			(decoded.text, suffix.to_owned())
-		}
-		Mode::Raw => {
-			let suffix = if (1..=5).contains(&extension.len()) {
-				extension
-			} else {
-				"bin".to_owned()
-			};
-			(data, suffix)
-		}
-	};
+	let suffix = if (1..=5).contains(&extension.len()) { extension } else { "bin".to_owned() };
 
 	let path = temp_path("aionpak-preview", name, &suffix);
 	std::fs::write(&path, &data).map_err(|e| format!("{}: {e}", path.display()))?;

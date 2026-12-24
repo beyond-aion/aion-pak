@@ -53,7 +53,7 @@ pub struct Open {
 pub enum Action {
 	/// Show the file in Browse (a left click).
 	Show(Open),
-	/// Open the file in the program the system has for it, from the row's context menu.
+	/// Open the file in the program the system has for it, to look at or edit, from the row's context menu.
 	Launch(Open),
 }
 
@@ -203,7 +203,7 @@ fn act(response: &egui::Response, target: Open) -> Option<Action> {
 					.size(12.0)
 					.color(theme::pal(ui.ctx()).warning),
 			);
-		} else if ui.button("Open").clicked() {
+		} else if ui.button(crate::app::OPEN_EDIT).on_hover_text(crate::app::OPEN_EDIT_HINT).clicked() {
 			action = Some(Action::Launch(target.clone()));
 			ui.close();
 		}

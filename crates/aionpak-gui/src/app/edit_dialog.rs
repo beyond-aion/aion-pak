@@ -8,6 +8,7 @@ use std::sync::Arc;
 enum Answer {
 	Update,
 	Leave,
+	Discard,
 	Close,
 }
 
@@ -54,6 +55,15 @@ impl Shell {
 					if ui.add(theme::centered_button("Not now").min_size(size)).clicked() {
 						answer = Some(Answer::Leave);
 					}
+					ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+						if ui
+							.add(theme::centered_button("Discard").min_size(size))
+							.on_hover_text("Throw the edit away: opened again, the file is the one in the archive")
+							.clicked()
+						{
+							answer = Some(Answer::Discard);
+						}
+					});
 				});
 			}
 		});
@@ -67,6 +77,7 @@ impl Shell {
 				}
 			}
 			Some(Answer::Leave) => self.edits.decline(),
+			Some(Answer::Discard) => self.edits.discard(),
 			Some(Answer::Close) => self.edits.problem = None,
 			None => {}
 		}
@@ -94,6 +105,13 @@ impl Shell {
 		let Some(origin) = self.edits.finish(error) else {
 			return;
 		};
+		if changed {
+			// The folder table and the list beside it still have the old sizes.
+			self.contents.clear();
+			if let Some(folder) = &mut self.folder {
+				folder.archive_changed(&origin.archive);
+			}
+		}
 		let shown = self.archive.as_ref().is_some_and(|a| a.path == origin.archive);
 		// Something else opened meanwhile stays.
 		let empty = self.archive.is_none() && self.loading.is_none();
