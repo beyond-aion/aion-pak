@@ -120,19 +120,6 @@ fn is_command(args: &[std::ffi::OsString]) -> bool {
 	})
 }
 
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn every_subcommand_is_a_command() {
-		for name in aionpak_cli::command_names() {
-			let args = [std::ffi::OsString::from("aionpak"), std::ffi::OsString::from(name)];
-			assert!(is_command(&args), "{name} would open the window instead of running");
-		}
-	}
-}
-
 /// The binary is built as a GUI program, so it owns no console. When a command is run from a terminal, borrow the
 /// terminal's console and point the standard streams at it, or the output would go nowhere.
 #[cfg(windows)]
@@ -213,4 +200,17 @@ fn run(path: Option<PathBuf>, renderer: eframe::Renderer) -> eframe::Result {
 		options,
 		Box::new(move |cc| Ok(Box::new(app::Shell::new(&cc.egui_ctx, settings, path).with_dnd(dnd::Bridge::new(cc))))),
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn every_subcommand_is_a_command() {
+		for name in aionpak_cli::command_names() {
+			let args = [std::ffi::OsString::from("aionpak"), std::ffi::OsString::from(name)];
+			assert!(is_command(&args), "{name} would open the window instead of running");
+		}
+	}
 }

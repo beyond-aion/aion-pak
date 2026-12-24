@@ -652,7 +652,7 @@ fn last_ogg_seconds(data: &[u8], rate: u32) -> Option<f32> {
 	let tail = data.len().saturating_sub(64 * 1024);
 	let at = data[tail..].windows(4).rposition(|w| w == b"OggS")? + tail;
 	let granule = u64::from_le_bytes(data.get(at + 6..at + 14)?.try_into().ok()?);
-	(granule != u64::MAX).then(|| granule as f32 / rate as f32)
+	(granule != u64::MAX).then_some(granule as f32 / rate as f32)
 }
 
 /// The length of an Ogg stream from the granule position of its last page: exact, without decoding.
@@ -721,8 +721,10 @@ fn looks_like_text(data: &[u8]) -> bool {
 fn plain_text(data: Vec<u8>) -> Vec<u8> {
 	let utf16 = |bytes: &[u8], big: bool| -> Vec<u8> {
 		let units: Vec<u16> = bytes
-			.chunks_exact(2)
-			.map(|p| if big { u16::from_be_bytes([p[0], p[1]]) } else { u16::from_le_bytes([p[0], p[1]]) })
+			.as_chunks::<2>()
+			.0
+			.iter()
+			.map(|&p| if big { u16::from_be_bytes(p) } else { u16::from_le_bytes(p) })
 			.collect();
 		String::from_utf16_lossy(&units).into_bytes()
 	};

@@ -1519,7 +1519,7 @@ impl Shell {
 		);
 		// Too narrow for the pane beside the table, it goes under it, however short the window: a pane that never
 		// shows is a feature nobody finds. A short window gives the table a little more than half.
-		let below = !(side > 0.01) && has_details;
+		let below = side <= 0.01 && has_details;
 		// The gap between table and pane is a handle: dragged, it sets the pane's width beside the table or its
 		// height under it, remembered between runs.
 		let (table_rect, details_rect, gap) = if side > 0.01 {
@@ -1563,12 +1563,12 @@ impl Shell {
 		} else {
 			(table_rect, None)
 		};
-		if let Some((strip, beside)) = folded {
-			if folded_pane(ui, pal, strip, beside).clicked() {
-				self.details_open = true;
-				self.settings.pane_open = true;
-				self.save_settings();
-			}
+		if let Some((strip, beside)) = folded
+			&& folded_pane(ui, pal, strip, beside).clicked()
+		{
+			self.details_open = true;
+			self.settings.pane_open = true;
+			self.save_settings();
 		}
 		if let Some((gap, beside)) = gap {
 			let response = ui
@@ -1774,13 +1774,11 @@ impl Shell {
 				};
 				self.refilter();
 			}
-			Some(TableAction::Extract(key)) => {
-				if !self.busy() {
-					let names = self.names_of(&[RowKey::Folder(key)]);
-					self.extract_archive(ui.ctx(), Some(names));
-				}
+			Some(TableAction::Extract(key)) if !self.busy() => {
+				let names = self.names_of(&[RowKey::Folder(key)]);
+				self.extract_archive(ui.ctx(), Some(names));
 			}
-			None => {}
+			Some(TableAction::Extract(_)) | None => {}
 		}
 		if let Some(pick) = pick {
 			self.pick_row(pick);

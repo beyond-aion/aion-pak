@@ -631,8 +631,11 @@ mod tests {
 		assert!(Query::new("UTF-8", true, false).unwrap().utf16.is_none());
 	}
 
+	/// Line number and text of each hit.
+	type Found = Vec<(usize, String)>;
+
 	/// The hits of `query` over `data` as the search finds them, and as a plain search over the decoded text does.
-	fn both_ways(name: &str, data: &[u8], query: &Query) -> (Vec<(usize, String)>, Vec<(usize, String)>) {
+	fn both_ways(name: &str, data: &[u8], query: &Query) -> (Found, Found) {
 		let pairs = |hits: Vec<Hit>| hits.into_iter().map(|h| (h.line, h.text)).collect::<Vec<_>>();
 		let decoded = match xml::detect(data) {
 			Form::Compiled | Form::Encrypted | Form::Utf16 => xml::decode(data, name, Encoding::Utf8).unwrap().text,

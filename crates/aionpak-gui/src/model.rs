@@ -318,7 +318,7 @@ impl Model {
 			let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
 			let n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
 			let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-			if !(length > 0.0) {
+			if length.is_nan() || length <= 0.0 {
 				continue;
 			}
 			// Both sides lit: many client meshes are single planes seen from either side.

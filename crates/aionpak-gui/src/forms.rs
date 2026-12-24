@@ -977,6 +977,7 @@ impl VerifyForm {
 }
 
 /// What to look for and where: the text or pattern, how to take it, and which files to read.
+#[derive(Default)]
 pub struct SearchForm {
 	pub source: Option<PathBuf>,
 	pub pattern: String,
@@ -987,20 +988,6 @@ pub struct SearchForm {
 	follow: FollowOpen,
 	/// The pattern last checked and what was wrong with it, so a bad regex is named as it is typed.
 	checked: Option<(String, bool, Option<String>)>,
-}
-
-impl Default for SearchForm {
-	fn default() -> Self {
-		SearchForm {
-			source: None,
-			pattern: String::new(),
-			regex: false,
-			match_case: false,
-			names: String::new(),
-			follow: FollowOpen::default(),
-			checked: None,
-		}
-	}
 }
 
 impl SearchForm {
