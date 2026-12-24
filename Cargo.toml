@@ -8,7 +8,7 @@ default-members = ["crates/aionpak-commons", "crates/aionpak-cli", "crates/aionp
 version = "1.4.1"
 authors = ["Birthright"]
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "GPL-3.0-or-later"
 
 [profile.release]
@@ -16,6 +16,8 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+# No absolute paths of the build machine in the programs: panic messages keep only the part inside the crate.
+trim-paths = "object"
 
 # An optimised build for trying changes: `cargo build --profile fast`. Code generation runs on every core, so a
 # rebuild takes about 8 s instead of 40; the program is about 20 % larger. Ship `release`.

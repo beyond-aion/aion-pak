@@ -74,10 +74,10 @@ impl<'a> Reader<'a> {
 		let Some(tail) = self.pool.get(offset as usize..) else {
 			return xml_err(format!("string offset {offset} outside the pool"));
 		};
-		let Some(len) = tail.iter().position(|&u| u == [0, 0]) else {
-			return xml_err("unterminated pool string");
-		};
-		Ok(PoolStr(&tail[..len]))
+		match tail.split_once(|&u| u == [0, 0]) {
+			Some((text, _)) => Ok(PoolStr(text)),
+			None => xml_err("unterminated pool string"),
+		}
 	}
 
 	/// Checks that nothing follows the root node.

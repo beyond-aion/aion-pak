@@ -1,6 +1,6 @@
 # Building Aion Pak
 
-You need [Rust](https://rustup.rs) 1.100 or newer and a C compiler (for libdeflate).
+You need [Rust](https://rustup.rs) 1.101 or newer and a C compiler (for libdeflate).
 
 ```sh
 cargo build --release
