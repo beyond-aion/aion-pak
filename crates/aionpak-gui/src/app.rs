@@ -4061,18 +4061,10 @@ fn table(ui: &mut egui::Ui, view: &TableView, pick: &mut Option<Pick>, action: &
 							*action = Some(TableAction::Open(index, preferred_mode(archive, index)));
 						}
 						response.container_context_menu(|ui| {
-							ui.set_min_width(200.0);
-							if !open::is_executable(&archive.rows[index].name)
-								&& ui
-									.button("Edit")
-									.on_hover_text("Open it in its program; once saved there, it can go back into the archive")
-									.clicked()
-							{
-								*action = Some(TableAction::Edit(index));
-								ui.close();
-							}
-							if let Some(mode) = entry_menu(ui, &archive.rows[index].name, archive.form(index).needs_decode()) {
-								*action = Some(TableAction::Open(index, mode));
+							match entry_menu(ui, &archive.rows[index].name, archive.form(index).needs_decode(), true) {
+								Some(EntryChoice::Open(mode)) => *action = Some(TableAction::Open(index, mode)),
+								Some(EntryChoice::Edit) => *action = Some(TableAction::Edit(index)),
+								None => {}
 							}
 						});
 					}
@@ -4081,7 +4073,14 @@ fn table(ui: &mut egui::Ui, view: &TableView, pick: &mut Option<Pick>, action: &
 		});
 }
 
-fn entry_menu(ui: &mut egui::Ui, name: &str, needs_decode: bool) -> Option<open::Mode> {
+/// What the context menu of a file asks for.
+enum EntryChoice {
+	Open(open::Mode),
+	Edit,
+}
+
+/// `editable` adds Edit, for the archive open in Browse: only there can the file go back in.
+fn entry_menu(ui: &mut egui::Ui, name: &str, needs_decode: bool, editable: bool) -> Option<EntryChoice> {
 	ui.set_min_width(200.0);
 	if open::is_executable(name) {
 		ui.label(
@@ -4092,11 +4091,20 @@ fn entry_menu(ui: &mut egui::Ui, name: &str, needs_decode: bool) -> Option<open:
 	} else {
 		if ui.button("Open").clicked() {
 			ui.close();
-			return Some(open::Mode::Raw);
+			return Some(EntryChoice::Open(open::Mode::Raw));
 		}
 		if needs_decode && ui.button("Open as text").clicked() {
 			ui.close();
-			return Some(open::Mode::Text);
+			return Some(EntryChoice::Open(open::Mode::Text));
+		}
+		if editable
+			&& ui
+				.button("Edit")
+				.on_hover_text("Open it in its program; once saved there, it can go back into the archive")
+				.clicked()
+		{
+			ui.close();
+			return Some(EntryChoice::Edit);
 		}
 	}
 	ui.separator();

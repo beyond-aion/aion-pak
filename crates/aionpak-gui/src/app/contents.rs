@@ -1,6 +1,6 @@
 //! Single-click preview of a pak in the folder table. Listing files only reads the directory.
 
-use super::{close_button, entry_menu, files, kind_color};
+use super::{EntryChoice, close_button, entry_menu, files, kind_color};
 use crate::browse;
 use crate::folder::FolderView;
 use crate::icons;
@@ -269,7 +269,7 @@ impl Contents {
 						ui.label("Checking format…");
 						return;
 					};
-					if let Some(mode) = entry_menu(ui, &file.name, decode) {
+					if let Some(EntryChoice::Open(mode)) = entry_menu(ui, &file.name, decode, false) {
 						picked = Some(Action::Open(index, mode));
 					}
 				});
