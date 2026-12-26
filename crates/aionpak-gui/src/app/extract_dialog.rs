@@ -1,5 +1,6 @@
 //! Review destination conflicts before an extraction starts.
-use super::{ExtractDialog, Shell, kind_color};
+use super::details::kind_color;
+use super::{ExtractDialog, Shell};
 use crate::icons::{self, Kind};
 use crate::jobs::{Decision, Overwrite};
 use crate::theme::{self, Palette};

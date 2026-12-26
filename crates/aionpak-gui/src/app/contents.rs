@@ -1,6 +1,7 @@
 //! Single-click preview of a pak in the folder table. Listing files only reads the directory.
 
-use super::{EntryChoice, close_button, entry_menu, files, kind_color};
+use super::details::{EntryChoice, entry_menu, files, kind_color};
+use super::frame::close_button;
 use crate::browse;
 use crate::folder::FolderView;
 use crate::icons;

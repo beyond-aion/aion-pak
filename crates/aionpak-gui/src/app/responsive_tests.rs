@@ -1,6 +1,8 @@
+use super::log::{LINE_GAP, LOG_LIMIT, wrapped_list};
 use super::*;
 use crate::jobs::Decision;
 use aionpak_commons::pak::{Codec, Flavor, PakWriter, WriteEntry};
+use egui::{FontFamily, FontId, Rect, Vec2};
 use std::fs;
 
 fn fixture(label: &str, entries: &[(&str, &[u8])]) -> PathBuf {
