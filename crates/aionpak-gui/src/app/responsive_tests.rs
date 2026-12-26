@@ -46,7 +46,11 @@ fn totals_count_overlapping_selections_once() {
 	]);
 	let partial = Totals::selected(&ar, &keys);
 	assert_eq!((partial.count, partial.size), (2, 3));
+	assert_eq!(expand(&ar, keys.iter()).collect::<Vec<_>>(), [(0, Some(0)), (1, Some(0))]);
+	keys.remove(&RowKey::Folder("a/".into()));
 	keys.insert(RowKey::Entry(2));
+	assert_eq!(expand(&ar, keys.iter()).collect::<Vec<_>>(), [(1, Some(1)), (2, None)]);
+	keys.insert(RowKey::Folder("a/".into()));
 	assert_eq!(Totals::selected(&ar, &keys), all);
 	drop(ar);
 	fs::remove_file(path).unwrap();

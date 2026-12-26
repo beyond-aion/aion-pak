@@ -3,6 +3,8 @@
 mod contents;
 mod edit_dialog;
 mod extract_dialog;
+mod selection;
+use selection::{Totals, expand};
 #[cfg(test)]
 mod responsive_tests;
 
@@ -689,23 +691,16 @@ impl Shell {
 		let Some(key) = self.items.get(position).and_then(Item::key) else {
 			return;
 		};
-		let keys: Vec<&RowKey> =
-			if self.selection.contains(&key) { self.selection.iter().collect() } else { vec![&key] };
 		let entries = archive.reader.entries();
-		let (mut items, mut taken, mut seen) = (Vec::new(), HashSet::new(), HashSet::new());
-		// Folders sort first, so a file selected along with its folder stays inside it.
-		for key in keys {
-			let (skip, indices) = match key {
-				RowKey::Folder(folder) => {
-					(folder.matches('/').count().saturating_sub(1), browse::under(&archive.rows, folder).collect())
-				}
-				RowKey::Entry(index) => (archive.rows[*index].path.matches('/').count(), vec![*index]),
-			};
-			for index in indices {
-				if seen.insert(index) {
-					dnd::add(&mut items, &mut taken, index, &entries[index].name, skip);
-				}
-			}
+		let (mut items, mut taken) = (Vec::new(), HashSet::new());
+		let mut add = |(index, depth): (usize, Option<usize>)| {
+			let skip = depth.unwrap_or_else(|| archive.rows[index].path.matches('/').count());
+			dnd::add(&mut items, &mut taken, index, &entries[index].name, skip);
+		};
+		if self.selection.contains(&key) {
+			expand(archive, self.selection.iter()).for_each(&mut add);
+		} else {
+			expand(archive, std::iter::once(&key)).for_each(add);
 		}
 		if items.is_empty() {
 			return;
@@ -1935,7 +1930,7 @@ impl Shell {
 		let Some(archive) = &self.archive else {
 			return HashSet::new();
 		};
-		expand(archive, keys.iter()).map(|index| archive.rows[index].name.clone()).collect()
+		expand(archive, keys.iter()).map(|(index, _)| archive.rows[index].name.clone()).collect()
 	}
 
 	/// Runs the extraction that waited for its destination, unless the dialog was cancelled, a job started since, or
@@ -3775,73 +3770,6 @@ fn breadcrumb(
 		}
 	});
 	jump
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
-struct Totals {
-	count: u64,
-	size: u64,
-	packed: u64,
-}
-
-impl Totals {
-	fn add(&mut self, row: &browse::Row) {
-		self.count += 1;
-		self.size += u64::from(row.size);
-		self.packed += u64::from(row.packed);
-	}
-
-	fn shown(archive: &Archive, items: &[Item]) -> Self {
-		let mut total = Self::default();
-		for item in items {
-			match item {
-				Item::Up => {}
-				Item::Entry(i) => total.add(&archive.rows[*i]),
-				Item::Folder(folder) => {
-					total.count += folder.files;
-					total.size += folder.size;
-					total.packed += folder.packed;
-				}
-			}
-		}
-		total
-	}
-
-	fn selected(archive: &Archive, keys: &BTreeSet<RowKey>) -> Self {
-		let mut total = Self::default();
-		for i in expand(archive, keys.iter()) {
-			total.add(&archive.rows[i]);
-		}
-		total
-	}
-}
-
-/// Filtering can leave both a folder and one of its files selected. Visit each entry at most once.
-fn expand<'a>(archive: &'a Archive, keys: impl Iterator<Item = &'a RowKey>) -> impl Iterator<Item = usize> + 'a {
-	let mut folders = HashSet::new();
-	let mut files = HashSet::new();
-	for key in keys {
-		match key {
-			RowKey::Entry(i) => files.insert(*i),
-			RowKey::Folder(path) => folders.insert(path.as_str()),
-		};
-	}
-	let mut indices = Vec::new();
-	if folders.is_empty() {
-		indices.extend(files);
-	} else if folders.len() == 1 && files.is_empty() {
-		indices.extend(browse::under(&archive.rows, folders.into_iter().next().unwrap()));
-	} else {
-		for (i, row) in archive.rows.iter().enumerate() {
-			if row.is_dir {
-				continue;
-			}
-			if files.contains(&i) || row.name_lower.match_indices('/').any(|(end, _)| folders.contains(&row.name_lower[..=end])) {
-				indices.push(i);
-			}
-		}
-	}
-	indices.into_iter()
 }
 
 /// What the archive table draws.
