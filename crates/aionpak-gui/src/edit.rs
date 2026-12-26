@@ -72,6 +72,8 @@ struct Session {
 	opened: State,
 	/// The contents that are in the archive already. `None` asks again after the next save whatever it holds.
 	content: Option<u32>,
+	/// The checksum of the latest save not asked about yet.
+	saved: Option<u32>,
 	/// The edit was thrown away: opened again, the file is written anew from the archive. It is still looked at
 	/// until then, for the editor may have it open and save it once more.
 	discarded: bool,
@@ -186,16 +188,17 @@ impl Edits {
 		if self.asking.is_some() || self.saving.is_some() {
 			return;
 		}
+		// Several saves may have come while a question was open: only the latest one of each file counts.
 		while let Ok((origin, sum)) = monitor.saved.try_recv() {
 			// A discard followed by Open reuses the path, but starts a different edit.
 			if let Some(origin) = origin.upgrade()
-				&& let Some(index) = self.sessions.iter().position(|s| Arc::ptr_eq(&origin, &s.origin))
-				&& self.sessions[index].content != Some(sum)
+				&& let Some(session) = self.sessions.iter_mut().find(|s| Arc::ptr_eq(&origin, &s.origin))
 			{
-				self.asking = Some(index);
-				break;
+				session.saved = Some(sum);
 			}
 		}
+		let unsaved = |s: &mut Session| s.saved.take().is_some_and(|sum| s.content != Some(sum));
+		self.asking = self.sessions.iter_mut().position(unsaved);
 	}
 
 	/// Leaves the archive as it is. The next save asks again.
@@ -388,6 +391,7 @@ fn begin(reader: &PakReader, index: usize) -> Result<Session, String> {
 		stored: entry.crc,
 		opened: seen,
 		content: Some(crc(&data)),
+		saved: None,
 		discarded: false,
 	})
 }
@@ -493,6 +497,44 @@ mod tests {
 		edits.poll(&ctx);
 		assert!(edits.asking().is_none());
 		std::fs::remove_file(file).unwrap();
+		drop(reader);
+		std::fs::remove_file(path).unwrap();
+	}
+
+	#[test]
+	fn only_the_latest_save_behind_a_question_counts() {
+		let path = archive("latest", "notes.txt", b"one");
+		let reader = PakReader::open(&path).unwrap();
+		let ctx = egui::Context::default();
+		let mut edits = Edits::default();
+		edits.send.send(begin(&reader, 0).unwrap()).unwrap();
+		edits.poll(&ctx);
+		let (send, saved) = mpsc::channel();
+		edits.monitor.as_mut().unwrap().saved = saved;
+		let origin = Arc::downgrade(&edits.sessions[0].origin);
+		let save = |text: &[u8]| send.send((origin.clone(), crc(text))).unwrap();
+
+		save(b"two");
+		edits.poll(&ctx);
+		assert!(edits.asking().is_some());
+		save(b"three");
+		save(b"four");
+		let update = edits.accept().unwrap();
+		*update.written.lock().unwrap() = Some(Written { stored: 1, edited: crc(b"four") });
+		edits.finish(None);
+		edits.poll(&ctx);
+		assert!(edits.asking().is_none());
+
+		// Saves the archive does not have ask once.
+		save(b"five");
+		save(b"six");
+		edits.poll(&ctx);
+		assert!(edits.asking().is_some());
+		edits.decline();
+		edits.poll(&ctx);
+		assert!(edits.asking().is_none());
+
+		std::fs::remove_file(&edits.sessions[0].origin.file).unwrap();
 		drop(reader);
 		std::fs::remove_file(path).unwrap();
 	}
