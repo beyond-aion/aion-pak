@@ -111,13 +111,23 @@ fn install_panic_log() {
 
 /// A command name or a help flag anywhere on the line means the user wants the CLI, not the window.
 fn is_command(args: &[std::ffi::OsString]) -> bool {
-	args.iter().skip(1).any(|arg| {
+	is_mistyped_command(args) || args.iter().skip(1).any(|arg| {
 		let arg = arg.to_string_lossy();
 		matches!(arg.as_ref(), "-h" | "--help" | "-V" | "--version")
 			// A file or folder that happens to be called `list` is something to open, not a command.
 			|| (aionpak_cli::command_names().iter().any(|name| name == arg.as_ref())
 				&& !Path::new(arg.as_ref()).exists())
 	})
+}
+
+/// `aionpak extrct x.pak`: a bare word that names nothing on disk. The CLI rejects it with an error, while the window
+/// would leave a script waiting. Anything shaped like a path still goes to the window, which reports a missing file.
+fn is_mistyped_command(args: &[std::ffi::OsString]) -> bool {
+	args.iter()
+		.skip(1)
+		.map(|arg| arg.to_string_lossy())
+		.find(|arg| !arg.starts_with('-'))
+		.is_some_and(|arg| !arg.is_empty() && !arg.contains(['/', '\\', '.', ':']) && !Path::new(arg.as_ref()).exists())
 }
 
 /// The binary is built as a GUI program, so it owns no console. When a command is run from a terminal, borrow the
@@ -212,5 +222,19 @@ mod tests {
 			let args = [std::ffi::OsString::from("aionpak"), std::ffi::OsString::from(name)];
 			assert!(is_command(&args), "{name} would open the window instead of running");
 		}
+	}
+
+	#[test]
+	fn a_mistyped_command_is_an_error_and_a_path_is_opened() {
+		let is_command = |line: &[&str]| is_command(&line.iter().map(Into::into).collect::<Vec<_>>());
+		assert!(is_command(&["aionpak", "extrct", "x.pak", "-o", "x"]));
+		assert!(is_command(&["aionpak", "unpack", "x.pak", "-o", "x"]));
+		assert!(is_command(&["aionpak", "-q", "extrct"]));
+		assert!(!is_command(&["aionpak"]));
+		assert!(!is_command(&["aionpak", "missing.pak"]));
+		assert!(!is_command(&["aionpak", "/no/such/folder"]));
+		assert!(!is_command(&["aionpak", "C:\\no\\folder"]));
+		// Tests run in the crate's own folder.
+		assert!(!is_command(&["aionpak", "src"]));
 	}
 }

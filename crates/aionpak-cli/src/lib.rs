@@ -67,7 +67,7 @@ enum Command {
 	#[command(after_help = "Example: aionpak list Data/World/World.pak")]
 	List { pak: PathBuf },
 	/// Extract an archive, or every archive under a folder
-	#[command(after_help = "\
+	#[command(alias = "unpack", after_help = "\
 One archive: the entries go straight into the output folder, with the manifest .aionpak.
 A folder: the tree is kept and every archive becomes a folder of the same name,
   <client>/Objects/npc/pet/pet.pak  ->  <out>/Objects/npc/pet/pet.pak/...
