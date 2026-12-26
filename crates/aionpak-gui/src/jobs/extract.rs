@@ -76,7 +76,7 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 			Source::Archive(reader, label) => {
 				check.archive(&reader, out, options.filter, &progress).map_err(Error::Format)?;
 				let Some(merge) = check.confirm(out, ask, &progress) else {
-					return Ok("cancelled".into());
+					return Err(Error::Cancelled);
 				};
 				if !matches!(merge, ops::Merge::Skip(_)) {
 					let (files, bytes) = ops::totals(&reader, options.filter);
@@ -126,21 +126,18 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 						merged.files.extend(found.files);
 						merged.directories.extend(found.directories);
 					}
-					if progress.cancelled() {
-						return Ok("cancelled".into());
-					}
+					progress.check()?;
 					check = merged;
 				}
 				let Some(merge) = check.confirm(out, ask, &progress) else {
-					return Ok("cancelled".into());
+					return Err(Error::Cancelled);
 				};
 				tree::extract_paks_with(&root, out, &paks, &options, &progress, Some(&merge))?;
 				(format!("{} archives into {}", paks.len(), out.display()), merge)
 			}
 		};
-		Ok(if progress.cancelled() {
-			"cancelled".into()
-		} else if let ops::Merge::Skip(skipped) = policy {
+		progress.check()?;
+		Ok(if let ops::Merge::Skip(skipped) = policy {
 			format!("{} skipped · {summary}", skipped.len())
 		} else {
 			summary

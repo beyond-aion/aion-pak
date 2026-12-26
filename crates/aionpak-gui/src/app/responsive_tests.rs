@@ -378,7 +378,7 @@ fn streamed_preview_matches_complete_decoding() {
 	fs::remove_file(path).unwrap();
 }
 
-fn extraction_done(job: &jobs::Job) -> Result<String, String> {
+fn extraction_done(job: &jobs::Job) -> aionpak_commons::Result<String> {
 	let JobEvent::Done(result) = job.events.recv_timeout(Duration::from_secs(10)).unwrap();
 	result
 }
@@ -423,7 +423,7 @@ fn replacement_is_limited_to_confirmed_paths_and_respects_selection() {
 		} else {
 			q.respond(Decision::Cancel);
 		}
-		assert_eq!(extraction_done(&job).unwrap(), "cancelled");
+		assert!(matches!(extraction_done(&job), Err(aionpak_commons::Error::Cancelled)));
 		assert_eq!(fs::read(&one).unwrap(), b"old");
 		assert!(!two.exists());
 	}
@@ -540,12 +540,14 @@ fn tree_confirms_once_before_the_first_batch_and_keeps_unrelated_files() {
 		)
 	};
 	for replace in [false, true] {
-		let job = start();
+		let mut job = start();
 		let q = question(&job);
 		assert_eq!(q.files, [last.join("one")]);
 		assert!(!out.join("00.pak").exists());
 		q.respond(if replace { Decision::Replace } else { Decision::Cancel });
-		extraction_done(&job).unwrap();
+		job.finish(extraction_done(&job));
+		assert_eq!(job.cancelled, !replace);
+		assert!(!job.failed);
 		assert_eq!(job.progress.error_count(), 0);
 		assert_eq!(job.files(), if replace { (66, 66) } else { (0, 0) });
 		assert_eq!(fs::read(last.join("other")).unwrap(), b"keep");
@@ -564,7 +566,7 @@ fn tree_confirms_once_before_the_first_batch_and_keeps_unrelated_files() {
 		.collect();
 	assert_eq!(q.files, expected);
 	q.respond(Decision::Cancel);
-	assert_eq!(extraction_done(&job).unwrap(), "cancelled");
+	assert!(matches!(extraction_done(&job), Err(aionpak_commons::Error::Cancelled)));
 	// Skip a mix of existing files and manifests across the batch boundary.
 	fs::write(last.join("one"), "edited").unwrap();
 	fs::write(last.join(".aionpak"), "original").unwrap();
@@ -681,7 +683,7 @@ fn confirmation_pauses_job_time_and_stops_busy_animation() {
 	output.textures_delta.clear();
 	let job = shell.job.as_ref().unwrap();
 	assert!(!job.waiting());
-	assert_eq!(extraction_done(job).unwrap(), "cancelled");
+	assert!(matches!(extraction_done(job), Err(aionpak_commons::Error::Cancelled)));
 	assert_eq!(fs::read(out.join("one")).unwrap(), b"keep");
 	drop(shell);
 	drop(ar);

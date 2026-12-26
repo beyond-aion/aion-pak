@@ -99,8 +99,7 @@ impl Shell {
 	}
 
 	/// The update is done: Browse shows the archive as it is now, at the edited file.
-	pub(super) fn edit_saved(&mut self, ctx: &egui::Context, error: Option<String>) {
-		let changed = error.is_none();
+	pub(super) fn edit_saved(&mut self, ctx: &egui::Context, error: Option<String>, changed: bool) {
 		let closed = std::mem::take(&mut self.reopen_edited);
 		let Some(origin) = self.edits.finish(error) else {
 			return;

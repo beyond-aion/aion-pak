@@ -33,7 +33,7 @@ pub enum JobKind {
 }
 
 pub enum JobEvent {
-	Done(Result<String, String>),
+	Done(Result<String, Error>),
 }
 
 pub struct Job {
@@ -46,6 +46,7 @@ pub struct Job {
 	pub finished_at: Option<Instant>,
 	pub summary: String,
 	pub failed: bool,
+	pub cancelled: bool,
 	pub events: Receiver<JobEvent>,
 	pub questions: Option<Receiver<Overwrite>>,
 	/// The folder the job works in, if any. Its problems name files under it, and the log shows those paths
@@ -114,15 +115,16 @@ impl Job {
 		)
 	}
 
-	pub fn finish(&mut self, result: Result<String, String>) {
+	pub fn finish(&mut self, result: Result<String, Error>) {
 		self.resume();
 		self.finished = true;
 		self.finished_at = Some(Instant::now());
 		match result {
 			Ok(summary) => self.summary = summary,
 			Err(error) => {
-				self.summary = error;
-				self.failed = true;
+				self.cancelled = matches!(error, Error::Cancelled);
+				self.failed = !self.cancelled;
+				self.summary = error.to_string();
 			}
 		}
 	}
@@ -137,11 +139,7 @@ where
 	let (sender, events) = mpsc::channel();
 	let worker_progress = Arc::clone(&progress);
 	thread::spawn(move || {
-		let result = match work(worker_progress) {
-			Err(Error::Cancelled) if kind != JobKind::Edit => Ok("cancelled".to_owned()),
-			Err(error) => Err(error.to_string()),
-			Ok(summary) => Ok(summary),
-		};
+		let result = work(worker_progress);
 		let _ = sender.send(JobEvent::Done(result));
 	});
 	Job {
@@ -154,6 +152,7 @@ where
 		finished_at: None,
 		summary: String::new(),
 		failed: false,
+		cancelled: false,
 		events,
 		questions: None,
 		base,
@@ -183,9 +182,8 @@ pub fn verify_path(path: PathBuf, deep: bool) -> Job {
 		verify::archive(&reader, &label, deep, &progress);
 		progress.archives_done.store(1, Relaxed);
 		let errors = progress.error_count();
-		Ok(if progress.cancelled() {
-			"cancelled".to_owned()
-		} else if errors == 0 {
+		progress.check()?;
+		Ok(if errors == 0 {
 			"checked, no problems".to_owned()
 		} else {
 			format!("{errors} problems")
@@ -201,12 +199,12 @@ pub fn verify_folder(root: PathBuf, deep: bool) -> Job {
 		verify::archives(&root, &paks, deep, &progress);
 		// A file the client never loads because a later archive has another copy is a warning, as in the CLI.
 		for over in optimize::overrides(&root, &progress)? {
+			progress.check()?;
 			progress.warn(optimize::override_text(&root, &over));
 		}
 		let errors = progress.error_count();
-		Ok(if progress.cancelled() {
-			"cancelled".to_owned()
-		} else if errors == 0 {
+		progress.check()?;
+		Ok(if errors == 0 {
 			format!("{} archives checked, no problems", paks.len())
 		} else {
 			format!("{} archives, {errors} problems", paks.len())
@@ -221,9 +219,7 @@ pub fn verify_archive(reader: Arc<PakReader>, label: String, deep: bool) -> Job 
 		progress.add_total(files, bytes);
 		verify::archive(&reader, &label, deep, &progress);
 		let errors = progress.error_count();
-		if progress.cancelled() {
-			return Ok("cancelled".to_owned());
-		}
+		progress.check()?;
 		Ok(if errors == 0 {
 			format!("{files} entries checked, no problems")
 		} else {
@@ -292,9 +288,7 @@ pub fn scan_forms(
 				},
 			)
 			.reduce(|| false, |a, b| a || b);
-		if progress.cancelled() {
-			return Ok("cancelled".to_owned());
-		}
+		progress.check()?;
 		if published {
 			ctx.request_repaint();
 		}
@@ -339,13 +333,13 @@ pub fn update_entry(update: edit::Update, open: Option<std::sync::Weak<PakReader
 	spawn(JobKind::Edit, title, None, move |progress| {
 		let origin = &update.origin;
 		let edited = std::fs::read(&origin.file).map_err(|e| Error::Format(format!("{}: {e}", origin.file.display())))?;
+		progress.check()?;
 		let edited_crc = edit::crc(&edited);
 		let data = origin.encode(edited).map_err(Error::Format)?;
+		progress.check()?;
 		let deadline = Instant::now() + std::time::Duration::from_secs(5);
 		while open.as_ref().is_some_and(|reader| reader.strong_count() != 0) && Instant::now() < deadline {
-			if progress.cancelled() {
-				return Err(Error::Cancelled);
-			}
+			progress.check()?;
 			thread::sleep(std::time::Duration::from_millis(20));
 		}
 		let stored = ops::replace_entry(&origin.archive, origin.index, &origin.name, update.stored, data, &progress)
@@ -372,9 +366,7 @@ pub fn convert(spec: ConvertSpec) -> Job {
 	let title = format!("converting {}", spec.input.display());
 	spawn(JobKind::Convert, title, None, move |progress| {
 		ops::convert(&spec.input, spec.out.as_deref(), spec.mode, &progress)?;
-		if progress.cancelled() {
-			return Ok("cancelled".to_owned());
-		}
+		progress.check()?;
 		let files = progress.files_done.load(Relaxed);
 		Ok(format!("{files} files converted"))
 	})
@@ -413,9 +405,7 @@ pub fn pak(spec: PakSpec) -> Job {
 			ops::pak(&spec.dir, &spec.out, &options, &progress)?;
 			progress.archives_done.store(1, Relaxed);
 		}
-		if progress.cancelled() {
-			return Ok("cancelled".to_owned());
-		}
+		progress.check()?;
 		let files = progress.files_done.load(Relaxed);
 		Ok(format!("{files} files into {}", spec.out.display()))
 	})
@@ -429,13 +419,12 @@ pub fn compare(first: PathBuf, second: PathBuf, slot: crate::compare_view::Slot)
 		progress.set_current("comparing the file lists");
 		let report = compare::trees_with_progress(&first, &second, &progress)?;
 		for pak in &report.paks {
+			progress.check()?;
 			if let compare::PakStatus::Unreadable(why) = &pak.status {
 				progress.error(format!("{}: {why}", pak.path));
 			}
 		}
-		if progress.cancelled() {
-			return Ok("cancelled".to_owned());
-		}
+		progress.check()?;
 		let differ = report
 			.paks
 			.iter()
@@ -502,11 +491,10 @@ pub fn search(
 			}
 			progress.archives_done.store(1, Relaxed);
 		}
+		progress.check()?;
 		let slot = slot.lock().unwrap();
 		Ok(if slot.capped {
 			format!("stopped at {} lines in {} files", slot.lines, slot.files)
-		} else if progress.cancelled() {
-			"cancelled".to_owned()
 		} else if slot.lines == 0 {
 			"nothing found".to_owned()
 		} else {
@@ -576,9 +564,7 @@ pub fn optimize(spec: OptimizeSpec) -> Job {
 			OptimizeMode::Undo { .. } => unreachable!("handled above"),
 		};
 		let outcome = optimize::optimize(&client, &target, backup.as_deref(), &options, &progress)?;
-		if progress.cancelled() {
-			return Ok("cancelled".to_owned());
-		}
+		progress.check()?;
 		let rest = if outcome.recompressed.is_empty() {
 			String::new()
 		} else {

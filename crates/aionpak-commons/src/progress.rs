@@ -79,7 +79,7 @@ impl Progress {
 		self.cancel.load(Relaxed)
 	}
 
-	pub(crate) fn check(&self) -> crate::Result<()> {
+	pub fn check(&self) -> crate::Result<()> {
 		if self.cancelled() {
 			return Err(crate::Error::Cancelled);
 		}

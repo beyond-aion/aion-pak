@@ -980,7 +980,7 @@ impl Shell {
 			};
 			job.finish(result);
 			if job.kind == JobKind::Extract {
-				self.extract_dialog = if job.progress.cancelled() {
+				self.extract_dialog = if job.cancelled {
 					None
 				} else if job.failed {
 					Some(ExtractDialog::Error(job.summary.clone()))
@@ -991,14 +991,14 @@ impl Shell {
 					None
 				};
 			}
-			let (summary, failed, kind) = (job.summary.clone(), job.failed, job.kind);
+			let (summary, failed, cancelled, kind) = (job.summary.clone(), job.failed, job.cancelled, job.kind);
 			self.log_line(failed, if failed { format!("failed: {summary}") } else { summary });
 			match kind {
 				JobKind::Verify => self.verify_report = std::mem::take(&mut self.job_problems),
 				JobKind::Compare => self.compare_view.take_result(),
 				JobKind::Edit => {
 					let error = failed.then(|| self.job.as_ref().map(|job| job.summary.clone()).unwrap_or_default());
-					self.edit_saved(ctx, error);
+					self.edit_saved(ctx, error, !failed && !cancelled);
 				}
 				_ => {}
 			}
@@ -2340,7 +2340,7 @@ impl Shell {
 		// Before the first run and while one runs without problems there is nothing to say; the status bar shows
 		// the progress.
 		if lines.is_empty() {
-			if job.is_some_and(|job| job.finished && !job.failed) {
+			if job.is_some_and(|job| job.finished && !job.failed && !job.cancelled) {
 				ui.label(RichText::new("No problems found.").size(13.0).color(pal.success));
 			}
 			return;
@@ -4455,17 +4455,25 @@ fn finished_job(ui: &mut egui::Ui, job: &Job, lines_cleared: bool, open_log: &mu
 	let pal = theme::pal(ui.ctx());
 	let errors = job.progress.error_count();
 	let warnings = job.progress.problem_count() - errors;
+	let cancelled = job.cancelled;
 	let color = if job.failed || errors > 0 {
 		pal.error
-	} else if warnings > 0 {
+	} else if cancelled || warnings > 0 {
 		pal.warning
 	} else {
 		pal.success
 	};
 	status_dot(ui, color);
-	ui.label(RichText::new(if job.failed { "Failed" } else { "Done" }).size(12.5).strong().color(color));
-	ui.add(Label::new(RichText::new(&job.summary).size(12.5).color(pal.text)).truncate())
-		.on_hover_text(&job.summary);
+	let (status, detail) = if cancelled {
+		("Cancelled", &job.title)
+	} else if job.failed {
+		("Failed", &job.summary)
+	} else {
+		("Done", &job.summary)
+	};
+	ui.label(RichText::new(status).size(12.5).strong().color(color));
+	ui.add(Label::new(RichText::new(detail).size(12.5).color(pal.text)).truncate())
+		.on_hover_text(detail);
 	ui.label(theme::mono(human_time(job.duration())).color(pal.muted()));
 	if errors > 0 || warnings > 0 {
 		let plural = |count: usize, one: &str| if count == 1 { format!("1 {one}") } else { format!("{count} {one}s") };
