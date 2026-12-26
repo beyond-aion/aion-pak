@@ -6,11 +6,11 @@ use aionpak_commons::pak::{Codec, PakReader};
 use aionpak_commons::xml::{self, Encoding, Form, Utf8Origin};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 /// How often the files being edited are looked at.
-pub const POLL: Duration = Duration::from_millis(700);
+const POLL: Duration = Duration::from_millis(700);
 
 /// Where an edited file came from and how to turn it back.
 pub struct Origin {
@@ -21,8 +21,8 @@ pub struct Origin {
 	/// The form it was decoded from; `None` for a file that was written out as stored.
 	form: Option<Form>,
 	utf8: Option<Utf8Origin>,
-	/// The text was well-formed XML when it was opened, so it has to be when it goes back.
-	well_formed: bool,
+	/// Text that was well-formed on open needs validation if restoring it does not already parse it.
+	validate: bool,
 }
 
 impl Origin {
@@ -31,7 +31,7 @@ impl Origin {
 		let Some(form) = self.form else {
 			return Ok(data);
 		};
-		if self.well_formed {
+		if self.validate {
 			check_xml(&data).map_err(|e| format!("{}: {e}", self.name))?;
 		}
 		xml::restore(&data, form, self.utf8.as_ref(), &self.name, true)
@@ -69,10 +69,7 @@ struct Session {
 	origin: Arc<Origin>,
 	/// The checksum of the entry in the archive; another one there means somebody else changed it.
 	stored: u32,
-	/// The state of the file last dealt with.
-	seen: State,
-	/// A newer state, taken up once it holds still from one look to the next: the editor may still be writing.
-	fresh: Option<State>,
+	opened: State,
 	/// The contents that are in the archive already. `None` asks again after the next save whatever it holds.
 	content: Option<u32>,
 	/// The edit was thrown away: opened again, the file is written anew from the archive. It is still looked at
@@ -104,7 +101,7 @@ pub struct Edits {
 	sessions: Vec<Session>,
 	send: Sender<Session>,
 	opened: Receiver<Session>,
-	last_look: Instant,
+	monitor: Option<Monitor>,
 	asking: Option<usize>,
 	saving: Option<Saving>,
 	/// Why the last update failed, until it is read.
@@ -118,7 +115,7 @@ impl Default for Edits {
 			sessions: Vec::new(),
 			send,
 			opened,
-			last_look: Instant::now(),
+			monitor: None,
 			asking: None,
 			saving: None,
 			problem: None,
@@ -169,29 +166,36 @@ impl Edits {
 			.collect()
 	}
 
-	pub fn active(&self) -> bool {
-		!self.sessions.is_empty()
-	}
-
 	/// The file a question is open about.
 	pub fn asking(&self) -> Option<&Origin> {
 		self.asking.map(|index| &*self.sessions[index].origin)
 	}
 
 	/// Looks for files saved since the last time.
-	pub fn poll(&mut self) {
+	pub fn poll(&mut self, ctx: &egui::Context) {
 		while let Ok(session) = self.opened.try_recv() {
+			let monitor = self.monitor.get_or_insert_with(|| Monitor::new(ctx.clone()));
+			let _ = monitor.watch.send(Watch::new(&session));
 			let same = |s: &Session| s.origin.file == session.origin.file;
 			match self.sessions.iter().position(same) {
 				Some(index) => self.sessions[index] = session,
 				None => self.sessions.push(session),
 			}
 		}
-		if self.asking.is_some() || self.saving.is_some() || self.last_look.elapsed() < POLL {
+		let Some(monitor) = &self.monitor else { return };
+		if self.asking.is_some() || self.saving.is_some() {
 			return;
 		}
-		self.last_look = Instant::now();
-		self.asking = self.sessions.iter_mut().position(Session::saved);
+		while let Ok((origin, sum)) = monitor.saved.try_recv() {
+			// A discard followed by Open reuses the path, but starts a different edit.
+			if let Some(origin) = origin.upgrade()
+				&& let Some(index) = self.sessions.iter().position(|s| Arc::ptr_eq(&origin, &s.origin))
+				&& self.sessions[index].content != Some(sum)
+			{
+				self.asking = Some(index);
+				break;
+			}
+		}
 	}
 
 	/// Leaves the archive as it is. The next save asks again.
@@ -243,27 +247,90 @@ impl Edits {
 	}
 }
 
-impl Session {
-	/// Whether the file holds something new since it was last dealt with.
-	fn saved(&mut self) -> bool {
-		// Gone for a moment while an editor puts the new file in its place.
-		let Some(state) = state(&self.origin.file) else {
-			return false;
-		};
-		if state == self.seen {
+/// Keep disk access and checksum work off the UI thread. Only a settled save wakes the window.
+struct Monitor {
+	watch: Sender<Watch>,
+	saved: Receiver<(Weak<Origin>, u32)>,
+}
+
+impl Monitor {
+	fn new(ctx: egui::Context) -> Self {
+		let (watch, incoming) = mpsc::channel::<Watch>();
+		let (send, saved) = mpsc::channel();
+		std::thread::spawn(move || {
+			let mut files = Vec::new();
+			let mut next = Instant::now() + POLL;
+			loop {
+				match incoming.recv_timeout(next.saturating_duration_since(Instant::now())) {
+					Ok(file) => files.push(file),
+					Err(mpsc::RecvTimeoutError::Disconnected) => return,
+					Err(mpsc::RecvTimeoutError::Timeout) => {
+						files.retain_mut(|file| {
+							let Some(origin) = file.origin.upgrade() else { return false };
+							if let Some(sum) = file.saved(&origin.file)
+								&& send.send((file.origin.clone(), sum)).is_ok()
+							{
+								ctx.request_repaint();
+							}
+							true
+						});
+						next = Instant::now() + POLL;
+					}
+				}
+			}
+		});
+		Self { watch, saved }
+	}
+}
+
+struct Watch {
+	origin: Weak<Origin>,
+	seen: State,
+	fresh: Option<State>,
+	last_change: Instant,
+	next_check: Instant,
+}
+
+impl Watch {
+	fn new(session: &Session) -> Self {
+		Self {
+			origin: Arc::downgrade(&session.origin),
+			seen: session.opened,
+			fresh: None,
+			last_change: Instant::now(),
+			next_check: Instant::now(),
+		}
+	}
+
+	fn saved(&mut self, path: &Path) -> Option<u32> {
+		if Instant::now() < self.next_check {
+			return None;
+		}
+		// Editors may keep a file open indefinitely, even after Discard. Check idle files less often.
+		let current = state(path);
+		if current.is_none() || current == Some(self.seen) {
 			self.fresh = None;
-			return false;
+			if self.last_change.elapsed() > Duration::from_secs(120) {
+				self.next_check = Instant::now() + POLL * 5;
+			}
+			return None;
 		}
-		if self.fresh != Some(state) {
-			self.fresh = Some(state);
-			return false;
+		let current = current?;
+		self.last_change = Instant::now();
+		if self.fresh != Some(current) {
+			self.fresh = Some(current);
+			return None;
 		}
-		let Ok(data) = std::fs::read(&self.origin.file) else {
-			return false;
-		};
-		self.seen = state;
+		let mut file = std::fs::File::open(path).ok()?;
+		let mut crc = flate2::CrcReader::new(&mut file);
+		std::io::copy(&mut crc, &mut std::io::sink()).ok()?;
+		if state(path) != Some(current) {
+			self.fresh = None;
+			return None;
+		}
+		self.seen = current;
 		self.fresh = None;
-		self.content != Some(crc(&data))
+		Some(crc.crc().sum())
 	}
 }
 
@@ -301,7 +368,10 @@ fn begin(reader: &PakReader, index: usize) -> Result<Session, String> {
 	} else {
 		(data, None, None)
 	};
-	let well_formed = form.is_some() && !xml::is_html_name(&name) && check_xml(&data).is_ok();
+	// Compiled XML is validated as part of restoring it. Avoid compiling the whole document twice.
+	let validate = matches!(form, Some(Form::Text | Form::Utf16 | Form::Encrypted))
+		&& !xml::is_html_name(&name)
+		&& check_xml(&data).is_ok();
 	let file = open::edit_path(reader.path(), &name);
 	std::fs::write(&file, &data).map_err(|e| format!("{}: {e}", file.display()))?;
 	let seen = state(&file).ok_or_else(|| format!("{}: cannot be read back", file.display()))?;
@@ -313,11 +383,10 @@ fn begin(reader: &PakReader, index: usize) -> Result<Session, String> {
 			name,
 			form,
 			utf8,
-			well_formed,
+			validate,
 		}),
 		stored: entry.crc,
-		seen,
-		fresh: None,
+		opened: seen,
 		content: Some(crc(&data)),
 		discarded: false,
 	})
@@ -352,6 +421,7 @@ mod tests {
 		let path = archive("xml", "a/items.xml", &compiled);
 		let reader = PakReader::open(&path).unwrap();
 		let session = begin(&reader, 0).unwrap();
+		assert!(!session.origin.validate);
 		let opened = std::fs::read_to_string(&session.origin.file).unwrap();
 		assert!(opened.contains("id=\"1\""), "{opened}");
 
@@ -385,17 +455,44 @@ mod tests {
 		assert_eq!(left_there(&edits.known(&path), &reader, 0), None);
 		// The editor still has it open: another save asks again.
 		std::fs::write(&file, b"three").unwrap();
-		assert!(!edits.sessions[0].saved());
-		assert!(edits.sessions[0].saved());
+		let mut watch = Watch::new(&edits.sessions[0]);
+		assert_eq!(watch.saved(&file), None);
+		assert_eq!(watch.saved(&file), Some(crc(b"three")));
 
 		// Opened again, it is the archive's own, and takes the place of the discarded one.
 		edits.send.send(begin(&reader, 0).unwrap()).unwrap();
-		edits.poll();
+		edits.poll(&egui::Context::default());
 		assert_eq!(std::fs::read(&file).unwrap(), b"one");
 		assert_eq!((edits.sessions.len(), edits.sessions[0].discarded), (1, false));
-		assert!(!edits.sessions[0].saved());
+		assert_eq!(Watch::new(&edits.sessions[0]).saved(&file), None);
 
 		std::fs::remove_file(&file).unwrap();
+		drop(reader);
+		std::fs::remove_file(path).unwrap();
+	}
+
+	#[test]
+	fn background_save_prompts_only_for_the_current_session() {
+		let path = archive("monitor", "notes.txt", b"one");
+		let reader = PakReader::open(&path).unwrap();
+		let ctx = egui::Context::default();
+		let mut edits = Edits::default();
+		edits.send.send(begin(&reader, 0).unwrap()).unwrap();
+		edits.poll(&ctx);
+		let file = edits.sessions[0].origin.file.clone();
+		std::fs::write(&file, b"two!").unwrap();
+		let deadline = Instant::now() + Duration::from_secs(6);
+		while edits.asking().is_none() {
+			assert!(Instant::now() < deadline);
+			std::thread::sleep(Duration::from_millis(25));
+			edits.poll(&ctx);
+		}
+		assert_eq!(edits.asking().unwrap().file, file);
+		edits.discard();
+		edits.send.send(begin(&reader, 0).unwrap()).unwrap();
+		edits.poll(&ctx);
+		assert!(edits.asking().is_none());
+		std::fs::remove_file(file).unwrap();
 		drop(reader);
 		std::fs::remove_file(path).unwrap();
 	}
@@ -404,15 +501,16 @@ mod tests {
 	fn a_save_is_noticed_once_it_settles() {
 		let path = archive("poll", "notes.txt", b"one");
 		let reader = PakReader::open(&path).unwrap();
-		let mut session = begin(&reader, 0).unwrap();
-		assert!(!session.saved());
+		let session = begin(&reader, 0).unwrap();
+		let mut watch = Watch::new(&session);
+		assert_eq!(watch.saved(&session.origin.file), None);
 		std::fs::write(&session.origin.file, b"two!").unwrap();
-		assert!(!session.saved());
-		assert!(session.saved());
-		assert!(!session.saved());
+		assert_eq!(watch.saved(&session.origin.file), None);
+		assert_eq!(watch.saved(&session.origin.file), Some(crc(b"two!")));
+		assert_eq!(watch.saved(&session.origin.file), None);
 
 		std::fs::remove_file(&session.origin.file).unwrap();
-		assert!(!session.saved());
+		assert_eq!(watch.saved(&session.origin.file), None);
 		drop(reader);
 		std::fs::remove_file(path).unwrap();
 	}

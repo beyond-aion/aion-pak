@@ -887,11 +887,7 @@ impl Shell {
 			folder.poll(ctx);
 		}
 		self.poll_dnd(ctx);
-		self.edits.poll();
-		if self.edits.active() {
-			// Nothing else wakes the window when an editor saves.
-			ctx.request_repaint_after(edit::POLL);
-		}
+		self.edits.poll(ctx);
 		let mut loaded = None;
 		if let Some(loading) = &self.loading {
 			match loading.receiver.try_recv() {
