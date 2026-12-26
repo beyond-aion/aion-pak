@@ -713,6 +713,14 @@ pub fn optimize(
 			"the output folder is the client or inside it; use --apply to optimise in place".into(),
 		));
 	}
+	let list_dir = apply.unwrap_or(out);
+	let list_path = list_dir.join(LIST_NAME);
+	if list_path.try_exists()? {
+		return Err(Error::Format(format!(
+			"{} already exists. Choose a new folder to keep the previous undo list.",
+			list_path.display()
+		)));
+	}
 	let roots = scan_roots(client);
 	let mut all = Vec::new();
 	for r in &roots {
@@ -813,9 +821,18 @@ pub fn optimize(
 		);
 	}
 	// Written as work happens, so a run that stops halfway can still be undone.
-	let list_dir = apply.unwrap_or(out);
+	if let Some(backup) = apply {
+		let merged = plans.iter().flat_map(|plan| plan.merged.iter().map(PathBuf::as_path));
+		for rel in merged.chain(rest.iter().map(|path| path.trim_prefix(client))) {
+			let dst = backup.join(rel);
+			if dst.try_exists()? {
+				return Err(Error::Format(format!("{} already exists in the backup", dst.display())));
+			}
+		}
+	}
 	fs::create_dir_all(list_dir)?;
-	let mut list = fs::File::create(list_dir.join(LIST_NAME))?;
+	// Another run may have claimed this folder while the archives were being scanned.
+	let mut list = fs::File::create_new(list_path)?;
 	writeln!(list, "{LIST_HEADER}")?;
 	for plan in &plans {
 		if progress.cancelled() {
@@ -1071,6 +1088,37 @@ mod tests {
 		let e = r.entries().iter().find(|e| e.name.ends_with(b"a.txt")).unwrap();
 		assert_eq!(e.compressed_size, at12);
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn a_second_apply_preserves_the_first_backup() {
+		let dir = scratch("repeat-apply");
+		let (client, backup) = (dir.join("client"), dir.join("backup"));
+		let opts = OptimizeOptions {
+			level: None,
+			xml: None,
+			decrypt: false,
+			html: None,
+			volume_size: MIN_VOLUME_SIZE,
+			recompress_rest: false,
+		};
+		let a = client.join("Data/a.pak");
+		write_pak(&a, "a.txt", b"first", 0);
+		write_pak(&client.join("Data/b.pak"), "b.txt", b"second", 0);
+		let original = fs::read(&a).unwrap();
+		let apply = || optimize(&client, &client, Some(&backup), &opts, &Progress::default());
+		let existing = backup.join("Data/a.pak");
+		write_pak(&existing, "other.txt", b"previous", 0);
+		assert!(apply().is_err());
+		assert!(!backup.join(LIST_NAME).exists());
+		fs::remove_file(existing).unwrap();
+		apply().unwrap();
+		let list = fs::read(backup.join(LIST_NAME)).unwrap();
+		assert!(apply().is_err());
+		assert_eq!(fs::read(backup.join(LIST_NAME)).unwrap(), list);
+		assert_eq!(undo(&client, &backup, &Progress::default()).unwrap(), (1, 2));
+		assert_eq!(fs::read(a).unwrap(), original);
+		fs::remove_dir_all(dir).unwrap();
 	}
 
 	#[test]
