@@ -661,6 +661,8 @@ fn bound(paks: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, PathBuf)> {
 /// Plans and builds every scanned folder of `client`. Volumes go to `out` (mirroring the client); with `apply`,
 /// `out` is the client itself and the merged archives are moved into `backup`.
 pub const LIST_NAME: &str = "aionpak-optimize.txt";
+/// What the list is called once everything in it was undone.
+const UNDONE_NAME: &str = "aionpak-optimize-undone.txt";
 const LIST_HEADER: &str =
 	"# volumes written and archives they replace; aionpak optimize <client> --undo <this folder> reverts it";
 
@@ -670,6 +672,7 @@ pub fn undo(client: &Path, backup: &Path, progress: &Progress) -> Result<(usize,
 	let list = fs::read_to_string(backup.join(LIST_NAME))
 		.map_err(|e| Error::Format(format!("{}: {e}", backup.join(LIST_NAME).display())))?;
 	let (mut deleted, mut restored) = (0, 0);
+	let mut complete = true;
 	// The list holds paths the way the system that wrote it spells them; a list written on Windows has `\`, which
 	// Linux takes as part of the name. `/` separates on both.
 	let entries: Vec<(&str, String)> = list
@@ -688,12 +691,16 @@ pub fn undo(client: &Path, backup: &Path, progress: &Progress) -> Result<(usize,
 			// An archive recompressed in place is both; without its backup copy, deleting it would lose it.
 			if replaced.contains(rel.as_str()) && !backup.join(rel).exists() {
 				progress.error(format!("{}: no copy in the backup, left as it is", v.display()));
+				complete = false;
 				continue;
 			}
 			match fs::remove_file(&v) {
 				Ok(()) => deleted += 1,
 				Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-				Err(e) => progress.error(format!("{}: {e}", v.display())),
+				Err(e) => {
+					progress.error(format!("{}: {e}", v.display()));
+					complete = false;
+				}
 			}
 		}
 	}
@@ -701,6 +708,7 @@ pub fn undo(client: &Path, backup: &Path, progress: &Progress) -> Result<(usize,
 		if *kind == "replaced" {
 			let (src, dst) = (backup.join(rel), client.join(rel));
 			if !src.exists() {
+				complete &= dst.exists();
 				continue;
 			}
 			if dst.exists() {
@@ -708,12 +716,23 @@ pub fn undo(client: &Path, backup: &Path, progress: &Progress) -> Result<(usize,
 					"{}: exists in the client, the backup copy was left in place",
 					dst.display()
 				));
+				complete = false;
 				continue;
 			}
 			match fs::create_dir_all(dst.parent().unwrap()).and_then(|_| fs::rename(&src, &dst)) {
 				Ok(()) => restored += 1,
-				Err(e) => progress.error(format!("{}: {e}", src.display())),
+				Err(e) => {
+					progress.error(format!("{}: {e}", src.display()));
+					complete = false;
+				}
 			}
+		}
+	}
+	if complete {
+		// Nothing left to undo: the folder may take the next backup.
+		let list = backup.join(LIST_NAME);
+		if let Err(e) = fs::rename(&list, backup.join(UNDONE_NAME)) {
+			progress.warn(format!("{}: {e}", list.display()));
 		}
 	}
 	Ok((deleted, restored))
@@ -1172,6 +1191,16 @@ mod tests {
 		let list = fs::read(backup.join(LIST_NAME)).unwrap();
 		assert!(apply().is_err());
 		assert_eq!(fs::read(backup.join(LIST_NAME)).unwrap(), list);
+		// An undo that could not restore everything keeps the list for another try.
+		fs::write(&a, b"in the way").unwrap();
+		assert_eq!(undo(&client, &backup, &Progress::default()).unwrap(), (1, 1));
+		assert!(backup.join(LIST_NAME).exists());
+		fs::remove_file(&a).unwrap();
+		assert_eq!(undo(&client, &backup, &Progress::default()).unwrap(), (0, 1));
+		assert_eq!(fs::read(&a).unwrap(), original);
+		assert!(!backup.join(LIST_NAME).exists());
+		// After a complete undo the folder takes a new backup.
+		apply().unwrap();
 		assert_eq!(undo(&client, &backup, &Progress::default()).unwrap(), (1, 2));
 		assert_eq!(fs::read(a).unwrap(), original);
 		fs::remove_dir_all(dir).unwrap();
