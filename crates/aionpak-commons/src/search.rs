@@ -543,7 +543,10 @@ pub fn archives(
 ) {
 	progress.archives_total.fetch_add(paks.len() as u64, Relaxed);
 	let mut remaining = query.limit.unwrap_or(usize::MAX);
-	for batch in paks.chunks(64) {
+	// Limited searches can stop after the first batch. Unlimited CLI runs count the full input
+	// up front so their byte-based progress bar has a stable total.
+	let batch_size = if query.limit.is_some() { 64 } else { paks.len().max(1) };
+	for batch in paks.chunks(batch_size) {
 		if remaining == 0 || progress.cancelled() {
 			break;
 		}

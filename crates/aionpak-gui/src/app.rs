@@ -4402,7 +4402,7 @@ fn running_job(ui: &mut egui::Ui, job: &mut Job) {
 	}
 	let total = job.progress.bytes_total.load(std::sync::atomic::Ordering::Relaxed);
 	let current = job.progress.current();
-	if total == 0 {
+	if total == 0 && job.search_archives().is_none() {
 		// Still preparing (reading directories, planning): no amount to measure yet, so say what it is doing
 		// instead of a frozen 0%.
 		busy_bar(ui, 180.0);
@@ -4411,12 +4411,15 @@ fn running_job(ui: &mut egui::Ui, job: &mut Job) {
 		ui.label(theme::mono(phase).color(pal.text_dim));
 		return;
 	}
-	progress_bar(ui, job.fraction(), 180.0);
-	ui.label(theme::mono(format!("{:>3.0}%", job.fraction() * 100.0)).color(pal.text));
+	let fraction = job.fraction();
+	progress_bar(ui, fraction, 180.0);
+	ui.label(theme::mono(format!("{:>3.0}%", fraction * 100.0)).color(pal.text));
 	ui.add(Label::new(RichText::new(&job.title).size(12.5).color(pal.text)).truncate());
 	let mut facts = Vec::new();
 	let (files_done, files_total) = job.files();
-	if files_total > 0 {
+	if let Some((done, total)) = job.search_archives() {
+		facts.push(format!("{done}/{total} archives"));
+	} else if files_total > 0 {
 		facts.push(format!("{files_done}/{files_total} files"));
 	}
 	facts.push(format!("{}/s", human_bytes(job.rate() as u64)));

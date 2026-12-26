@@ -86,8 +86,14 @@ impl Job {
 		self.progress.bytes_done.load(Relaxed) as f64 / seconds
 	}
 
+	/// Folder searches open archives in batches, so only the archive count is known up front.
+	pub fn search_archives(&self) -> Option<(u64, u64)> {
+		let total = self.progress.archives_total.load(Relaxed);
+		(self.kind == JobKind::Search && total > 1).then(|| (self.progress.archives_done.load(Relaxed), total))
+	}
+
 	pub fn eta(&self) -> Option<f64> {
-		if self.finished {
+		if self.finished || self.search_archives().is_some() {
 			return None;
 		}
 		let done = self.progress.bytes_done.load(Relaxed);
@@ -100,8 +106,9 @@ impl Job {
 	}
 
 	pub fn fraction(&self) -> f32 {
-		let done = self.progress.bytes_done.load(Relaxed);
-		let total = self.progress.bytes_total.load(Relaxed);
+		let (done, total) = self.search_archives().unwrap_or_else(|| {
+			(self.progress.bytes_done.load(Relaxed), self.progress.bytes_total.load(Relaxed))
+		});
 		if total == 0 {
 			return 0.0;
 		}

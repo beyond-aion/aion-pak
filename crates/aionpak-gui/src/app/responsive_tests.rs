@@ -911,6 +911,8 @@ fn search_keeps_one_limit_across_archive_batches() {
 		groups.push((name.to_owned(), hits.len()));
 	});
 	assert_eq!(groups.len(), 65);
+	assert_eq!(progress.archives_done.load(std::sync::atomic::Ordering::Relaxed), 65);
+	assert_eq!(progress.archives_total.load(std::sync::atomic::Ordering::Relaxed), 66);
 	for (i, (label, lines)) in groups.iter().enumerate() {
 		assert_eq!(label, &format!("{i:02}.pak"));
 		assert_eq!(*lines, if i == 64 { 1 } else { 2 });
