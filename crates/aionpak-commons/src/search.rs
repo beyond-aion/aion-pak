@@ -12,7 +12,7 @@ use regex::bytes::{Regex, RegexBuilder};
 use regex_syntax::hir::{Class, Hir, HirKind};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 /// Lines longer than this are cut around the match in a hit.
 const LINE_CHARS: usize = 240;
@@ -36,6 +36,7 @@ fn is_binary_name(name: &str) -> bool {
 
 /// What to look for.
 pub struct Query {
+	limit: Option<usize>,
 	regex: Regex,
 	/// Text that every match contains, one of several alternatives, as a regex in the case the query uses. `None`
 	/// when the pattern requires no text (`\d+`, `.`).
@@ -134,6 +135,12 @@ fn spans_lines(hir: &Hir) -> bool {
 }
 
 impl Query {
+	/// Return at most the first `limit` matching lines in archive order. CLI searches are unlimited.
+	pub fn with_limit(mut self, limit: usize) -> Self {
+		self.limit = Some(limit);
+		self
+	}
+
 	/// `literal` takes the pattern as plain text; otherwise it is a regular expression in the syntax of the
 	/// `regex` crate. Case is ignored with `ignore_case`.
 	pub fn new(pattern: &str, literal: bool, ignore_case: bool) -> Result<Self, regex::Error> {
@@ -168,6 +175,7 @@ impl Query {
 			.and_then(|texts| texts.iter().map(|t| utf16_source(t, ignore_case)).collect::<Option<Vec<_>>>())
 			.and_then(|sources| RegexBuilder::new(&format!("(?-u){}", sources.join("|"))).unicode(false).build().ok());
 		Ok(Query {
+			limit: None,
 			regex,
 			pool_check: required.is_some() && texts.as_ref().is_some_and(|texts| texts.iter().all(|t| fits_pool(t))),
 			required,
@@ -191,9 +199,60 @@ pub struct Hit {
 	pub at: std::ops::Range<usize>,
 }
 
+/// Parallel entries share one allowance. If later entries used it up first, the ordered consumer
+/// finishes the interrupted entry with its own remaining allowance.
+#[derive(Default)]
+struct Scan<'a> {
+	progress: Option<&'a Progress>,
+	room: Option<&'a AtomicUsize>,
+	interrupted: AtomicBool,
+}
+
+impl Scan<'_> {
+	fn stopped(&self) -> bool {
+		if self.progress.is_some_and(Progress::cancelled) {
+			return true;
+		}
+		if self.room.is_some_and(|room| room.load(Relaxed) == 0) {
+			self.interrupted.store(true, Relaxed);
+			return true;
+		}
+		false
+	}
+
+	fn reserve(&self) -> bool {
+		if let Some(room) = self.room
+			&& room.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err()
+		{
+			self.interrupted.store(true, Relaxed);
+			return false;
+		}
+		true
+	}
+}
+
+struct Render<'a> {
+	text: String,
+	scan: &'a Scan<'a>,
+}
+
+impl xml::text::Out for Render<'_> {
+	fn cancelled(&self) -> bool {
+		self.scan.stopped()
+	}
+
+	fn push(&mut self, c: char) {
+		self.text.push(c);
+	}
+
+	fn push_str(&mut self, s: &str) {
+		self.text.push_str(s);
+	}
+}
+
 /// The text a search looks at: decoded XML and HTML, UTF-16 as UTF-8, other data as it is. `None` for binary data,
 /// and for compiled XML that cannot match `query` (see `Query::pool_check`).
-fn searchable<'a>(name: &str, data: &'a [u8], query: &Query) -> Option<Cow<'a, [u8]>> {
+fn searchable<'a>(name: &str, data: &'a [u8], query: &Query, scan: &Scan) -> Option<Cow<'a, [u8]>> {
 	let form = xml::detect(data);
 	if form == Form::Compiled
 		&& query.pool_check
@@ -207,6 +266,15 @@ fn searchable<'a>(name: &str, data: &'a [u8], query: &Query) -> Option<Cow<'a, [
 	}
 	let decoded = match form {
 		Form::Compiled | Form::Encrypted if !xml::is_xml_name(name) => None,
+		Form::Compiled => {
+			let mut output = Render {
+				text: String::with_capacity(data.len() * 5),
+				scan,
+			};
+			xml::text::write(data, "UTF-8", &mut output)
+				.ok()
+				.map(|()| output.text.into_bytes())
+		}
 		// UTF-16 text that is not XML is only converted: decoding would put an XML declaration in front of it.
 		Form::Text | Form::Utf16 if !xml::is_xml_name(name) => match xml::as_text(data) {
 			Ok(text) if text.as_ptr() != data.as_ptr() => Some(text.into_owned().into_bytes()),
@@ -237,12 +305,14 @@ fn count_lf(units: &[u8]) -> usize {
 /// The matching lines of UTF-16LE text (without its byte order mark), found in the UTF-16 itself with `utf16`; only
 /// those lines are converted, to be matched again with the query and cut as `lines` cuts them. The same hits as
 /// `lines` over the converted text, without converting a 200 MB file to find three lines in it.
-fn utf16_lines(entry: &str, units: &[u8], query: &Query, utf16: &Regex) -> Vec<Hit> {
+fn utf16_lines(entry: &str, units: &[u8], query: &Query, utf16: &Regex, scan: &Scan) -> Vec<Hit> {
 	let mut hits = Vec::new();
 	// Decoding XML without a declaration puts one in front, on a line of its own, and the lines are numbered as the
 	// decoded file shows them (in the preview, or extracted).
 	let (mut at, mut line, mut counted) = (0, first_line(entry, units), 0);
-	while let Some(found) = utf16.find_at(units, at) {
+	while !scan.stopped()
+		&& let Some(found) = utf16.find_at(units, at)
+	{
 		// A match across two code units is no match; one starting a byte later may still be.
 		if !found.start().is_multiple_of(2) {
 			at = found.start() + 1;
@@ -258,10 +328,20 @@ fn utf16_lines(entry: &str, units: &[u8], query: &Query, utf16: &Regex) -> Vec<H
 		line += count_lf(&units[counted..start]);
 		counted = start;
 		at = end + 2;
-		let text: String = char::decode_utf16(units[start..end].as_chunks::<2>().0.iter().map(|u| u16::from_le_bytes(*u)))
-			.map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-			.collect();
-		hits.extend(lines(entry, text.as_bytes(), query).into_iter().map(|hit| Hit { line, ..hit }));
+		let text: String = char::decode_utf16(
+			units[start..end]
+				.as_chunks::<2>()
+				.0
+				.iter()
+				.map(|u| u16::from_le_bytes(*u)),
+		)
+		.map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+		.collect();
+		hits.extend(
+			lines(entry, text.as_bytes(), query, scan)
+				.into_iter()
+				.map(|hit| Hit { line, ..hit }),
+		);
 		if at >= units.len() {
 			break;
 		}
@@ -275,12 +355,16 @@ const PIECE_BYTES: usize = 4 << 20;
 
 /// Line 1 of UTF-16LE `units` as decoding shows it: XML without a declaration gets one in front.
 fn first_line(entry: &str, units: &[u8]) -> usize {
-	if xml::is_xml_name(entry) && !utf16_declares(units) { 2 } else { 1 }
+	if xml::is_xml_name(entry) && !utf16_declares(units) {
+		2
+	} else {
+		1
+	}
 }
 
 /// The matching lines of UTF-16LE text (without its byte order mark) for a query no match of which crosses a line
 /// break: the text is split at line breaks into pieces that are converted and searched in parallel.
-fn utf16_pieces(entry: &str, units: &[u8], query: &Query, piece_bytes: usize) -> Vec<Hit> {
+fn utf16_pieces(entry: &str, units: &[u8], query: &Query, piece_bytes: usize, scan: &Scan) -> Vec<Hit> {
 	let mut bounds = vec![0];
 	while let Some(&last) = bounds.last()
 		&& units.len() - last > piece_bytes
@@ -295,19 +379,34 @@ fn utf16_pieces(entry: &str, units: &[u8], query: &Query, piece_bytes: usize) ->
 	if bounds.last() != Some(&units.len()) {
 		bounds.push(units.len());
 	}
-	let pieces: Vec<(usize, Vec<Hit>)> = bounds
-		.par_windows(2)
-		.map(|w| {
-			let piece = &units[w[0]..w[1]];
-			let (text, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(piece);
-			(count_lf(piece), lines(entry, text.as_bytes(), query))
-		})
-		.collect();
+	let search_piece = |w: &[usize]| {
+		if scan.stopped() {
+			return (0, Vec::new());
+		}
+		let piece = &units[w[0]..w[1]];
+		let (text, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(piece);
+		(count_lf(piece), lines(entry, text.as_bytes(), query, scan))
+	};
 	let mut line = first_line(entry, units) - 1;
 	let mut hits = Vec::new();
-	for (breaks, piece) in pieces {
-		hits.extend(piece.into_iter().map(|hit| Hit { line: line + hit.line, ..hit }));
+	let mut append = |(breaks, piece): (usize, Vec<Hit>)| {
+		hits.extend(piece.into_iter().map(|hit| Hit {
+			line: line + hit.line,
+			..hit
+		}));
 		line += breaks;
+	};
+	if scan.room.is_some() {
+		// Only a prefix of this file may fit. Keep its pieces in order.
+		for w in bounds.windows(2) {
+			if scan.stopped() {
+				break;
+			}
+			append(search_piece(w));
+		}
+	} else {
+		let pieces: Vec<_> = bounds.par_windows(2).map(search_piece).collect();
+		pieces.into_iter().for_each(append);
 	}
 	hits
 }
@@ -318,27 +417,36 @@ fn utf16_declares(units: &[u8]) -> bool {
 	let text: String = char::decode_utf16(head.as_chunks::<2>().0.iter().map(|u| u16::from_le_bytes(*u)))
 		.map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
 		.collect();
-	text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']).starts_with("<?xml")
+	text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n'])
+		.starts_with("<?xml")
 }
 
 /// The matching lines of `text`, one hit per line.
-fn lines(entry: &str, text: &[u8], query: &Query) -> Vec<Hit> {
+fn lines(entry: &str, text: &[u8], query: &Query, scan: &Scan) -> Vec<Hit> {
 	let mut hits = Vec::new();
 	let mut line = 1;
 	let mut counted = 0;
 	let mut next = 0;
 	for found in query.regex.find_iter(text) {
+		if scan.stopped() {
+			break;
+		}
 		if found.start() < next {
 			continue;
 		}
-		let start = text[..found.start()].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-		let end = text[found.start()..].iter().position(|&b| b == b'\n').map_or(text.len(), |i| found.start() + i);
+		if !scan.reserve() {
+			break;
+		}
+		let start = memchr::memrchr(b'\n', &text[..found.start()]).map_or(0, |i| i + 1);
+		let end = memchr::memchr(b'\n', &text[found.start()..]).map_or(text.len(), |i| found.start() + i);
 		line += text[counted..start].iter().filter(|&&b| b == b'\n').count();
 		counted = start;
 		next = end + 1;
 		let content = &text[start..end];
 		let content = content.strip_suffix(b"\r").unwrap_or(content);
-		let (from, to) = (found.start() - start, (found.end() - start).min(content.len()));
+		// A zero-width match at the LF of CRLF lies past the stripped CR.
+		let from = (found.start() - start).min(content.len());
+		let to = (found.end() - start).min(content.len());
 		hits.push(cut(entry, line, content, from, to));
 	}
 	hits
@@ -362,38 +470,48 @@ fn cut(entry: &str, line: usize, content: &[u8], from: usize, to: usize) -> Hit 
 	Hit {
 		entry: entry.to_owned(),
 		line,
-		text: format!("{head}{matched}{after}{tail}").trim_end().to_owned(),
+		text: format!("{head}{matched}{}{tail}", after.trim_end()),
 		at,
 	}
 }
 
-fn entry_hits(pak: &PakReader, entry: &Entry, query: &Query, codec: &mut Codec, buffer: &mut Vec<u8>) -> crate::Result<Vec<Hit>> {
+fn entry_hits(
+	pak: &PakReader,
+	entry: &Entry,
+	query: &Query,
+	codec: &mut Codec,
+	buffer: &mut Vec<u8>,
+	scan: &Scan,
+) -> crate::Result<Vec<Hit>> {
+	if scan.stopped() {
+		return Ok(Vec::new());
+	}
 	let name = names::to_text(&entry.name);
 	if is_binary_name(&name) {
 		return Ok(Vec::new());
 	}
 	pak.read_into(entry, codec, buffer)?;
+	if scan.stopped() {
+		return Ok(Vec::new());
+	}
 	if let Some(utf16) = &query.utf16
 		&& buffer.starts_with(&[0xff, 0xfe])
 		&& buffer.len().is_multiple_of(2)
 	{
 		if query.line_local {
-			return Ok(utf16_lines(&name, &buffer[2..], query, utf16));
+			return Ok(utf16_lines(&name, &buffer[2..], query, utf16, scan));
 		}
 		if !utf16.is_match(&buffer[2..]) {
 			return Ok(Vec::new());
 		}
 	}
-	if query.line_local
-		&& query.declaration_safe
-		&& buffer.starts_with(&[0xff, 0xfe])
-		&& buffer.len().is_multiple_of(2)
+	if query.line_local && query.declaration_safe && buffer.starts_with(&[0xff, 0xfe]) && buffer.len().is_multiple_of(2)
 	{
-		return Ok(utf16_pieces(&name, &buffer[2..], query, PIECE_BYTES));
+		return Ok(utf16_pieces(&name, &buffer[2..], query, PIECE_BYTES, scan));
 	}
-	Ok(match searchable(&name, buffer, query) {
-		Some(text) => lines(&name, &text, query),
-		None => Vec::new(),
+	Ok(match searchable(&name, buffer, query, scan) {
+		Some(text) if !scan.stopped() => lines(&name, &text, query, scan),
+		_ => Vec::new(),
 	})
 }
 
@@ -405,34 +523,16 @@ pub fn archive(
 	filter: Option<&NameFilter>,
 	progress: &Progress,
 ) -> Vec<Hit> {
-	let chosen: Vec<&Entry> = pak
-		.entries()
-		.iter()
-		.filter(|e| !e.is_dir() && filter.is_none_or(|f| f(&names::to_text(&e.name))))
-		.collect();
-	chosen
-		.par_iter()
-		.map_init(
-			|| (Codec::new(0), Vec::new()),
-			|(codec, buffer), entry| {
-				if progress.cancelled() {
-					return Vec::new();
-				}
-				let hits = entry_hits(pak, entry, query, codec, buffer).unwrap_or_else(|err| {
-					progress.error(format!("{label}: {}: {err}", names::to_text(&entry.name)));
-					Vec::new()
-				});
-				progress.advance(1, entry.size as u64);
-				hits
-			},
-		)
-		.flatten_iter()
-		.collect()
+	let mut hits = Vec::new();
+	let mut remaining = query.limit.unwrap_or(usize::MAX);
+	search_batch(&[(label, pak)], query, filter, progress, &mut remaining, &mut |_, h| {
+		hits = h
+	});
+	hits
 }
 
 /// Searches the archives `paks` under `root` and hands the hits of each archive to `found` once it is done,
-/// with the archive's path relative to `root`, in the order of `paks`. The entries of all the archives share one
-/// queue, largest first, so a big XML file in one archive does not leave the pool idle while it is decoded.
+/// with the archive's path relative to the root. A batch shares the worker pool across archives.
 pub fn archives(
 	root: &Path,
 	paks: &[PathBuf],
@@ -442,36 +542,66 @@ pub fn archives(
 	found: &mut dyn FnMut(&str, Vec<Hit>),
 ) {
 	progress.archives_total.fetch_add(paks.len() as u64, Relaxed);
-	let readers: Vec<(String, PakReader)> = paks
-		.par_iter()
-		.filter_map(|rel| {
-			let label = rel.display().to_string();
-			match PakReader::open(&root.join(rel)) {
-				Ok(reader) => {
-					let (files, bytes) = crate::ops::totals(&reader, filter);
-					progress.add_total(files, bytes);
-					Some((label, reader))
+	let mut remaining = query.limit.unwrap_or(usize::MAX);
+	for batch in paks.chunks(64) {
+		if remaining == 0 || progress.cancelled() {
+			break;
+		}
+		let readers: Vec<(String, PakReader)> = batch
+			.par_iter()
+			.filter_map(|rel| {
+				if progress.cancelled() {
+					return None;
 				}
-				Err(err) => {
-					match err {
-						crate::Error::NotArchive => progress.warn(format!("{label}: not a zip archive, skipped")),
-						err => progress.error(format!("{label}: {err}")),
+				let label = rel.display().to_string();
+				match PakReader::open(&root.join(rel)) {
+					Ok(reader) => {
+						let (files, bytes) = crate::ops::totals(&reader, filter);
+						progress.add_total(files, bytes);
+						Some((label, reader))
 					}
-					progress.archives_done.fetch_add(1, Relaxed);
-					None
+					Err(err) => {
+						match err {
+							crate::Error::NotArchive => progress.warn(format!("{label}: not a zip archive, skipped")),
+							err => progress.error(format!("{label}: {err}")),
+						}
+						progress.archives_done.fetch_add(1, Relaxed);
+						None
+					}
 				}
+			})
+			.collect();
+		let inputs: Vec<_> = readers.iter().map(|(label, reader)| (label.as_str(), reader)).collect();
+		search_batch(&inputs, query, filter, progress, &mut remaining, &mut |label, hits| {
+			if !hits.is_empty() {
+				found(label, hits);
 			}
-		})
-		.collect();
+			progress.archives_done.fetch_add(1, Relaxed);
+		});
+	}
+}
+
+fn search_batch(
+	readers: &[(&str, &PakReader)],
+	query: &Query,
+	filter: Option<&NameFilter>,
+	progress: &Progress,
+	remaining: &mut usize,
+	found: &mut dyn FnMut(&str, Vec<Hit>),
+) {
 	// Every entry to search, as (archive, entry), archive after archive; an empty archive still gets a marker
 	// (`None`), so it is counted done in its turn.
 	let mut items: Vec<(usize, Option<&Entry>)> = Vec::new();
 	for (index, (_, reader)) in readers.iter().enumerate() {
+		if progress.cancelled() || *remaining == 0 {
+			return;
+		}
 		let before = items.len();
 		items.extend(
 			reader
 				.entries()
 				.iter()
+				.take_while(|_| !progress.cancelled())
 				.filter(|e| !e.is_dir() && filter.is_none_or(|f| f(&names::to_text(&e.name))))
 				.map(|e| (index, Some(e))),
 		);
@@ -480,57 +610,121 @@ pub fn archives(
 		}
 	}
 	let codecs = CodecPool::new(0);
-	let work = |&(index, entry): &(usize, Option<&Entry>)| -> Vec<Hit> {
+	let room = query.limit.map(|_| AtomicUsize::new(*remaining));
+	let search = |&(index, entry): &(usize, Option<&Entry>), room: Option<&AtomicUsize>| {
 		let Some(entry) = entry else {
-			return Vec::new();
+			return (Vec::new(), false);
 		};
-		if progress.cancelled() {
-			return Vec::new();
-		}
-		let (label, reader) = &readers[index];
+		let (label, reader) = readers[index];
+		let scan = Scan {
+			progress: Some(progress),
+			room,
+			..Default::default()
+		};
 		let hits = codecs
-			.with(|codec| entry_hits(reader, entry, query, codec, &mut Vec::new()))
+			.with(|codec| entry_hits(reader, entry, query, codec, &mut Vec::new(), &scan))
 			.unwrap_or_else(|err| {
 				progress.error(format!("{label}: {}: {err}", names::to_text(&entry.name)));
 				Vec::new()
 			});
-		progress.advance(1, entry.size as u64);
-		hits
+		(hits, scan.interrupted.load(Relaxed))
 	};
 	let mut current = (0, Vec::new());
-	let finish = |(index, hits): (usize, Vec<Hit>), found: &mut dyn FnMut(&str, Vec<Hit>)| {
-		if !hits.is_empty() {
-			found(&readers[index].0, hits);
-		}
-		progress.archives_done.fetch_add(1, Relaxed);
-	};
+	// Bound the queue even when thousands of tiny or empty entries fit in the byte window.
+	const MIN_COST: u64 = WINDOW_BYTES / 4096;
 	let _ = crate::ordered::run(
 		&items,
-		|&(_, entry)| entry.map_or(0, |e| e.size as u64),
+		|&(_, entry)| entry.map_or(0, |e| e.size as u64).max(MIN_COST),
 		WINDOW_BYTES,
 		BIG_BYTES,
-		work,
-		|hits| hits.iter().map(|h| (h.text.len() + h.entry.len()) as u64).sum(),
-		|i, hits| -> Result<(), ()> {
-			let index = items[i].0;
-			if index != current.0 {
-				finish(std::mem::replace(&mut current, (index, Vec::new())), found);
-			}
-			current.1.extend(hits);
+		|item| search(item, room.as_ref()),
+		|(hits, _)| {
+			hits.iter()
+				.map(|h| (size_of::<Hit>() + h.text.len() + h.entry.len()) as u64)
+				.sum::<u64>()
+				.max(MIN_COST)
+		},
+		|i, (mut hits, interrupted)| -> Result<(), ()> {
 			if progress.cancelled() {
+				return Err(());
+			}
+			let (index, entry) = items[i];
+			if index != current.0 {
+				found(readers[current.0].0, std::mem::take(&mut current.1));
+				current.0 = index;
+			}
+			if interrupted && hits.len() < *remaining {
+				// Later entries exhausted the shared slots. Only the missing prefix still matters.
+				hits = search(&items[i], Some(&AtomicUsize::new(*remaining))).0;
+			}
+			if let Some(entry) = entry {
+				progress.advance(1, entry.size as u64);
+			}
+			hits.truncate(*remaining);
+			*remaining -= hits.len();
+			current.1.extend(hits);
+			if *remaining == 0 || progress.cancelled() {
 				return Err(());
 			}
 			Ok(())
 		},
 	);
 	if !items.is_empty() && !progress.cancelled() {
-		finish(current, found);
+		found(readers[current.0].0, current.1);
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn lines(entry: &str, text: &[u8], query: &Query) -> Vec<Hit> {
+		super::lines(entry, text, query, &Scan::default())
+	}
+
+	fn searchable<'a>(name: &str, data: &'a [u8], query: &Query) -> Option<Cow<'a, [u8]>> {
+		super::searchable(name, data, query, &Scan::default())
+	}
+
+	#[test]
+	fn matches_at_line_end_have_valid_ranges() {
+		for pattern in ["$", r"\n", r"\r", r"\s+$"] {
+			let query = Query::new(pattern, false, false).unwrap();
+			let hits = lines("x", b"a\r\n\r\nb   \r\nc\r", &query);
+			assert!(!hits.is_empty());
+			for hit in hits {
+				assert!(hit.text.get(hit.at.clone()).is_some());
+			}
+		}
+	}
+
+	#[test]
+	fn a_budget_stops_each_text_path_and_respects_cancellation() {
+		let query = Query::new("q", true, false).unwrap();
+		let data = b"q\n".repeat(100);
+		let units = b"q\0\n\0".repeat(100);
+		let room = AtomicUsize::new(4);
+		let scan = Scan {
+			room: Some(&room),
+			..Default::default()
+		};
+		assert_eq!(super::lines("x", &data, &query, &scan).len(), 4);
+		room.store(4, Relaxed);
+		assert_eq!(
+			utf16_lines("x", &units, &query, query.utf16.as_ref().unwrap(), &scan).len(),
+			4
+		);
+		room.store(4, Relaxed);
+		let hits = utf16_pieces("x", &units, &query, 6, &scan);
+		assert_eq!(hits.iter().map(|h| h.line).collect::<Vec<_>>(), [1, 2, 3, 4]);
+		let progress = Progress::default();
+		progress.cancel();
+		let scan = Scan {
+			progress: Some(&progress),
+			..Default::default()
+		};
+		assert!(super::lines("x", &data, &query, &scan).is_empty());
+	}
 
 	#[test]
 	fn one_hit_per_line_with_numbers() {
@@ -618,7 +812,7 @@ mod tests {
 			let expected: Vec<(usize, String)> =
 				lines("x.xml", &converted, &query).into_iter().map(|h| (h.line, h.text)).collect();
 			let found: Vec<(usize, String)> = match &query.utf16 {
-				Some(utf16) => utf16_lines("x.xml", &data[2..], &query, utf16),
+				Some(utf16) => utf16_lines("x.xml", &data[2..], &query, utf16, &Scan::default()),
 				None => lines("x.xml", &searchable("x.xml", &data, &query).unwrap(), &query),
 			}
 			.into_iter()
@@ -647,10 +841,10 @@ mod tests {
 			&& data.starts_with(&[0xff, 0xfe])
 			&& query.line_local
 		{
-			fast = utf16_lines(name, &data[2..], query, utf16);
+			fast = utf16_lines(name, &data[2..], query, utf16, &Scan::default());
 		} else if query.utf16.is_none() && query.line_local && query.declaration_safe && data.starts_with(&[0xff, 0xfe]) {
 			// Pieces of a few lines, to see the line numbers carried across them.
-			fast = utf16_pieces(name, &data[2..], query, 16);
+			fast = utf16_pieces(name, &data[2..], query, 16, &Scan::default());
 		} else if !(data.starts_with(&[0xff, 0xfe]) && query.utf16.as_ref().is_some_and(|u| !u.is_match(&data[2..]))) {
 			fast = searchable(name, data, query).map_or_else(Vec::new, |text| lines(name, &text, query));
 		}
@@ -709,7 +903,7 @@ mod tests {
 			lines(name, &searchable(name, data, &query).unwrap(), &query).iter().map(|h| h.line).collect()
 		};
 		let fast = |name: &str, data: &[u8]| -> Vec<usize> {
-			utf16_lines(name, &data[2..], &query, query.utf16.as_ref().unwrap()).iter().map(|h| h.line).collect()
+			utf16_lines(name, &data[2..], &query, query.utf16.as_ref().unwrap(), &Scan::default()).iter().map(|h| h.line).collect()
 		};
 		let plain = utf16("a\r\nneedle\r\n");
 		let declared = utf16("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<a>needle</a>");

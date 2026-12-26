@@ -464,6 +464,8 @@ pub fn search(
 	let title = format!("searching {}", source.display());
 	let base = source.is_dir().then(|| source.clone());
 	spawn(JobKind::Search, title, base, move |progress| {
+		// Ask for one extra line to distinguish an exact fit from truncated results.
+		let query = query.with_limit(crate::search_view::MAX_LINES + 1);
 		let filter = |name: &str| {
 			let name = name.to_lowercase().replace('\\', "/");
 			names.iter().any(|query| crate::browse::matches(query, &name))
@@ -475,7 +477,9 @@ pub fn search(
 			if hits.len() > room {
 				hits.truncate(room);
 				slot.capped = true;
-				progress.cancel();
+			}
+			if hits.is_empty() {
+				return;
 			}
 			slot.lines += hits.len();
 			slot.files += hits.chunk_by(|a, b| a.entry == b.entry).count();

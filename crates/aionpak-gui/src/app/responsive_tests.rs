@@ -858,3 +858,57 @@ fn a_drop_fills_the_screen_it_lands_on() {
 	shell.take_dropped(&ctx, vec![a]);
 	assert_eq!(shell.resolving.len(), 1);
 }
+
+#[test]
+fn search_keeps_the_first_lines_even_when_workers_finish_out_of_order() {
+	use aionpak_commons::search::{self, Query};
+	use aionpak_commons::progress::Progress;
+	let first = b"a\r\n".repeat(30_000);
+	let second = b"b\r\n".repeat(30_000);
+	let path = fixture("limited", &[("a.txt", &first), ("b.txt", &second)]);
+	let reader = aionpak_commons::pak::PakReader::open(&path).unwrap();
+	let query = Query::new("$", false, false).unwrap();
+	assert_eq!(search::archive(&reader, "", &query, None, &Progress::default()).len(), 60_002);
+	drop(reader);
+	let slot = search_view::Slot::default();
+	let job = jobs::search(path.clone(), query, vec![], slot.clone());
+	let JobEvent::Done(result) = job.events.recv_timeout(Duration::from_secs(10)).unwrap();
+	assert!(result.unwrap().contains("stopped at 50000"));
+	let found = slot.lock().unwrap();
+	assert!(found.capped);
+	assert_eq!(found.groups.len(), 1);
+	let hits = &found.groups[0].hits;
+	assert_eq!(hits.len(), 50_000);
+	assert_eq!(hits[0].entry, "a.txt");
+	assert_eq!(hits[30_000].entry, "a.txt");
+	assert_eq!(hits[30_001].entry, "b.txt");
+	assert_eq!(hits[49_999].line, 19_999);
+	fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn search_keeps_one_limit_across_archive_batches() {
+	use aionpak_commons::progress::Progress;
+	use aionpak_commons::search::{self, Query};
+
+	let path = fixture("search-batches", &[("entry.txt", b"match\nmatch")]);
+	let root = path.with_extension("src");
+	fs::create_dir(&root).unwrap();
+	let paths: Vec<PathBuf> = (0..66).map(|i| format!("{i:02}.pak").into()).collect();
+	for rel in &paths {
+		fs::copy(&path, root.join(rel)).unwrap();
+	}
+	let query = Query::new("match", true, false).unwrap().with_limit(129);
+	let progress = Progress::default();
+	let mut groups = Vec::new();
+	search::archives(&root, &paths, &query, None, &progress, &mut |name, hits| {
+		groups.push((name.to_owned(), hits.len()));
+	});
+	assert_eq!(groups.len(), 65);
+	for (i, (label, lines)) in groups.iter().enumerate() {
+		assert_eq!(label, &format!("{i:02}.pak"));
+		assert_eq!(*lines, if i == 64 { 1 } else { 2 });
+	}
+	fs::remove_dir_all(root).unwrap();
+	fs::remove_file(path).unwrap();
+}
