@@ -1,7 +1,7 @@
 //! Resolve collisions before the first write, including manifests and all selected archives.
 
 use super::{Job, JobKind, spawn};
-use aionpak_commons::{manifest, names, ops, pak::PakReader, progress::Progress, tree, xml::Encoding};
+use aionpak_commons::{Error, manifest, names, ops, pak::PakReader, progress::Progress, tree, xml::Encoding};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -74,7 +74,7 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 		progress.set_current("Checking destination…");
 		let (summary, policy) = match source {
 			Source::Archive(reader, label) => {
-				check.archive(&reader, out, options.filter, &progress)?;
+				check.archive(&reader, out, options.filter, &progress).map_err(Error::Format)?;
 				let Some(merge) = check.confirm(out, ask, &progress) else {
 					return Ok("cancelled".into());
 				};
@@ -84,8 +84,7 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 				}
 				progress.archives_total.store(1, Relaxed);
 				progress.set_current(&label);
-				ops::extract_with(&reader, &label, out, &options, &progress, Some(&merge))
-					.map_err(|e| e.to_string())?;
+				ops::extract_with(&reader, &label, out, &options, &progress, Some(&merge))?;
 				progress.archives_done.store(1, Relaxed);
 				(
 					format!("{} files into {}", progress.files_total.load(Relaxed), out.display()),
@@ -95,13 +94,12 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 			Source::Folder { root, under, selected } => {
 				let paks = match selected {
 					Some(paks) => paks,
-					None => tree::find_paks(&root.join(&under))
-						.map_err(|e| e.to_string())?
+					None => tree::find_paks_with_progress(&root.join(&under), &progress)?
 						.into_iter()
 						.map(|pak| under.join(pak))
 						.collect(),
 				};
-				if check.directory(out)? {
+				if check.directory(out).map_err(Error::Format)? {
 					let results: Vec<Result<Check, String>> = paks
 						.par_iter()
 						.map(|rel| {
@@ -124,7 +122,7 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 						.collect();
 					let mut merged = Check::default();
 					for result in results {
-						let found = result?;
+						let found = result.map_err(Error::Format)?;
 						merged.files.extend(found.files);
 						merged.directories.extend(found.directories);
 					}
@@ -136,11 +134,7 @@ fn start(title: String, base: Option<PathBuf>, source: Source, request: ExtractR
 				let Some(merge) = check.confirm(out, ask, &progress) else {
 					return Ok("cancelled".into());
 				};
-				match tree::extract_paks_with(&root, out, &paks, &options, &progress, Some(&merge)) {
-					Ok(()) => {}
-					Err(aionpak_commons::Error::Cancelled) => return Ok("cancelled".into()),
-					Err(e) => return Err(e.to_string()),
-				}
+				tree::extract_paks_with(&root, out, &paks, &options, &progress, Some(&merge))?;
 				(format!("{} archives into {}", paks.len(), out.display()), merge)
 			}
 		};

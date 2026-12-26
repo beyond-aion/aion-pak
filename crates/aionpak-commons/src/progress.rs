@@ -79,6 +79,13 @@ impl Progress {
 		self.cancel.load(Relaxed)
 	}
 
+	pub(crate) fn check(&self) -> crate::Result<()> {
+		if self.cancelled() {
+			return Err(crate::Error::Cancelled);
+		}
+		Ok(())
+	}
+
 	pub fn error_count(&self) -> usize {
 		self.problems.lock().unwrap().iter().filter(|p| p.error).count()
 	}

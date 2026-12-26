@@ -4471,7 +4471,9 @@ fn running_job(ui: &mut egui::Ui, job: &mut Job) {
 		ui.add(Label::new(theme::mono(&job.title).color(pal.text_dim)).truncate());
 		return;
 	}
-	if ui.small_button("Cancel").clicked() {
+	if job.progress.cancelled() {
+		ui.label("Cancelling…");
+	} else if job.kind != JobKind::Undo && ui.small_button("Cancel").clicked() {
 		job.progress.cancel();
 	}
 	let total = job.progress.bytes_total.load(std::sync::atomic::Ordering::Relaxed);

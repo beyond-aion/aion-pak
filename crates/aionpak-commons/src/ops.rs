@@ -102,6 +102,7 @@ pub fn extract_with(
 		progress.add_total(selected.len() as u64, selected.iter().map(|e| e.size as u64).sum());
 	}
 	for d in &dirs {
+		progress.check()?;
 		fs::create_dir_all(d)?;
 	}
 
@@ -485,9 +486,10 @@ impl<'a> Original<'a> {
 	}
 }
 
-fn walk_files(dir: &Path) -> Result<Vec<(PathBuf, u64)>> {
+fn walk_files(dir: &Path, progress: &Progress) -> Result<Vec<(PathBuf, u64)>> {
 	let mut files = Vec::new();
 	for e in walkdir::WalkDir::new(dir).min_depth(1).sort_by_file_name() {
+		progress.check()?;
 		let e = e.map_err(|e| Error::Io(e.into()))?;
 		if e.file_type().is_file() && !(e.depth() == 1 && e.file_name() == manifest::FILE_NAME) {
 			let size = e.metadata().map_err(|e| Error::Io(e.into()))?.len();
@@ -498,9 +500,10 @@ fn walk_files(dir: &Path) -> Result<Vec<(PathBuf, u64)>> {
 }
 
 fn plan(dir: &Path, manifest: Option<&Manifest>, label: &str, progress: &Progress) -> Result<Vec<Item>> {
-	let mut on_disk: HashMap<PathBuf, u64> = walk_files(dir)?.into_iter().collect();
+	let mut on_disk: HashMap<PathBuf, u64> = walk_files(dir, progress)?.into_iter().collect();
 	let mut items = Vec::new();
 	for m in manifest.map(|m| &m.entries[..]).unwrap_or(&[]) {
+		progress.check()?;
 		let is_dir = matches!(m.name.last(), Some(b'/' | b'\\'));
 		let path = names::entry_path(dir, &m.name)?;
 		if is_dir {
@@ -795,6 +798,7 @@ pub fn convert(input: &Path, out: Option<&Path>, mode: Convert, progress: &Progr
 	let files: Vec<PathBuf> = if input.is_dir() {
 		let mut files = Vec::new();
 		for entry in walkdir::WalkDir::new(input).sort_by_file_name() {
+			progress.check()?;
 			let entry = entry.map_err(|e| Error::Io(e.into()))?;
 			if entry.file_type().is_file() && xml::is_xml_name(&entry.path().to_string_lossy()) {
 				files.push(entry.path().to_path_buf());
@@ -806,11 +810,15 @@ pub fn convert(input: &Path, out: Option<&Path>, mode: Convert, progress: &Progr
 	};
 	let sizes: u64 = files
 		.iter()
+		.take_while(|_| !progress.cancelled())
 		.filter_map(|path| fs::metadata(path).ok())
 		.map(|meta| meta.len())
 		.sum();
 	progress.add_total(files.len() as u64, sizes);
 	files.par_iter().for_each(|path| {
+		if progress.cancelled() {
+			return;
+		}
 		let target = match out {
 			None => path.clone(),
 			Some(dir) if input.is_dir() => dir.join(path.trim_prefix(input)),

@@ -51,6 +51,9 @@ pub fn archives(
 	let readers: Vec<(String, PakReader)> = paks
 		.par_iter()
 		.filter_map(|rel| {
+			if progress.cancelled() {
+				return None;
+			}
 			let label = rel.display().to_string();
 			match PakReader::open(&root.join(rel)) {
 				Ok(reader) => {

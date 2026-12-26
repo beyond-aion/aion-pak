@@ -17,8 +17,14 @@ fn is_pak(name: &std::ffi::OsStr) -> bool {
 
 /// Archives under `root`, relative to it, sorted.
 pub fn find_paks(root: &Path) -> Result<Vec<PathBuf>> {
+	find_paks_with_progress(root, &Progress::default())
+}
+
+pub fn find_paks_with_progress(root: &Path, progress: &Progress) -> Result<Vec<PathBuf>> {
+	progress.check()?;
 	let mut out = Vec::new();
 	for e in walkdir::WalkDir::new(root).sort_by_file_name() {
+		progress.check()?;
 		let e = e.map_err(|e| Error::Io(e.into()))?;
 		if e.file_type().is_file() && is_pak(e.file_name()) {
 			out.push(e.path().trim_prefix(root).to_path_buf());
@@ -29,9 +35,14 @@ pub fn find_paks(root: &Path) -> Result<Vec<PathBuf>> {
 
 /// Folders under `root` that stand for archives (`*.pak/`), relative to it, sorted. Their insides are not searched.
 pub fn find_pak_dirs(root: &Path) -> Result<Vec<PathBuf>> {
+	pak_dirs(root, &Progress::default())
+}
+
+fn pak_dirs(root: &Path, progress: &Progress) -> Result<Vec<PathBuf>> {
 	let mut out = Vec::new();
 	let mut it = walkdir::WalkDir::new(root).min_depth(1).sort_by_file_name().into_iter();
 	while let Some(e) = it.next() {
+		progress.check()?;
 		let e = e.map_err(|e| Error::Io(e.into()))?;
 		if e.file_type().is_dir() && is_pak(e.file_name()) {
 			out.push(e.path().trim_prefix(root).to_path_buf());
@@ -42,7 +53,7 @@ pub fn find_pak_dirs(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub fn extract_tree(root: &Path, out: &Path, opts: &ExtractOptions, progress: &Progress) -> Result<()> {
-	let paks = find_paks(root)?;
+	let paks = find_paks_with_progress(root, progress)?;
 	extract_paks(root, out, &paks, opts, progress)
 }
 
@@ -143,12 +154,15 @@ fn extract_batch(
 }
 
 pub fn repack_tree(root: &Path, out: &Path, opts: &PakOptions, progress: &Progress) -> Result<()> {
-	let dirs = find_pak_dirs(root)?;
+	let dirs = pak_dirs(root, progress)?;
 	progress.archives_total.fetch_add(dirs.len() as u64, Relaxed);
 	// Every folder is planned and counted first, so the progress runs against the whole tree from the start.
 	let plans: Vec<(String, ops::PakPlan)> = dirs
 		.par_iter()
 		.filter_map(|rel| {
+			if progress.cancelled() {
+				return None;
+			}
 			let label = rel.display().to_string();
 			match ops::plan_pak(&root.join(rel), &out.join(rel), opts, progress) {
 				Ok(plan) => {
@@ -156,6 +170,7 @@ pub fn repack_tree(root: &Path, out: &Path, opts: &PakOptions, progress: &Progre
 					progress.add_total(files, bytes);
 					Some((label, plan))
 				}
+				Err(Error::Cancelled) => None,
 				Err(e) => {
 					progress.error(format!("{label}: {e}"));
 					progress.archives_done.fetch_add(1, Relaxed);

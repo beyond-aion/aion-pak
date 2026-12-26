@@ -9,6 +9,7 @@
 use crate::error::{Error, Result};
 use crate::names;
 use crate::pak::{Entry, PakReader};
+use crate::progress::Progress;
 use crate::tree;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -144,24 +145,35 @@ impl Report {
 
 /// The entries of one archive by lookup key, in their stored order. A name stored twice keeps its first entry, the
 /// one the client finds.
-fn by_key(entries: &[Entry]) -> (Vec<Vec<u8>>, HashMap<Vec<u8>, &Entry>) {
+type Index<'a> = (Vec<Vec<u8>>, HashMap<Vec<u8>, &'a Entry>);
+
+fn by_key<'a>(entries: &'a [Entry], progress: &Progress) -> Result<Index<'a>> {
 	let mut order = Vec::with_capacity(entries.len());
 	let mut map = HashMap::with_capacity(entries.len());
 	for e in entries {
+		progress.check()?;
 		let key = names::lookup_key(&e.name);
 		if !map.contains_key(&key) {
 			map.insert(key.clone(), e);
 			order.push(key);
 		}
 	}
-	(order, map)
+	Ok((order, map))
 }
 
-fn diff_entries(path: String, a: &[Entry], b: &[Entry], first_empty: bool, second_empty: bool) -> PakDiff {
-	let (order_a, map_a) = by_key(a);
-	let (order_b, map_b) = by_key(b);
+fn diff_entries(
+	path: String,
+	a: &[Entry],
+	b: &[Entry],
+	first_empty: bool,
+	second_empty: bool,
+	progress: &Progress,
+) -> Result<PakDiff> {
+	let (order_a, map_a) = by_key(a, progress)?;
+	let (order_b, map_b) = by_key(b, progress)?;
 	let mut entries = Vec::new();
 	for key in &order_a {
+		progress.check()?;
 		let x = map_a[key];
 		match map_b.get(key) {
 			None => entries.push(EntryDiff {
@@ -180,6 +192,7 @@ fn diff_entries(path: String, a: &[Entry], b: &[Entry], first_empty: bool, secon
 		}
 	}
 	for key in &order_b {
+		progress.check()?;
 		if !map_a.contains_key(key) {
 			let y = map_b[key];
 			entries.push(EntryDiff {
@@ -190,16 +203,16 @@ fn diff_entries(path: String, a: &[Entry], b: &[Entry], first_empty: bool, secon
 			});
 		}
 	}
-	let shared = |order: &[Vec<u8>], other: &HashMap<Vec<u8>, &Entry>| -> Vec<Vec<u8>> {
-		order.iter().filter(|k| other.contains_key(*k)).cloned().collect()
-	};
-	let reordered = shared(&order_a, &map_b) != shared(&order_b, &map_a);
+	let shared_a = order_a.iter().filter(|k| map_b.contains_key(*k));
+	let shared_b = order_b.iter().filter(|k| map_a.contains_key(*k));
+	let reordered = shared_a.ne(shared_b);
+	progress.check()?;
 	let status = if entries.is_empty() && !reordered && first_empty == second_empty && a.len() == b.len() {
 		PakStatus::Same
 	} else {
 		PakStatus::Differs
 	};
-	PakDiff {
+	Ok(PakDiff {
 		path,
 		status,
 		first_entries: a.len(),
@@ -208,7 +221,7 @@ fn diff_entries(path: String, a: &[Entry], b: &[Entry], first_empty: bool, secon
 		second_empty,
 		reordered,
 		entries,
-	}
+	})
 }
 
 /// An archive, `None` for a file that is not an archive, or why it could not be read.
@@ -221,6 +234,10 @@ fn open(path: &Path) -> std::result::Result<Option<PakReader>, String> {
 }
 
 pub fn paks(path: String, a: &Path, b: &Path) -> PakDiff {
+	compare_pair(path, a, b, &Progress::default()).expect("a private progress cannot be cancelled")
+}
+
+fn compare_pair(path: String, a: &Path, b: &Path, progress: &Progress) -> Result<PakDiff> {
 	let blank = |status| PakDiff {
 		path: path.clone(),
 		status,
@@ -231,7 +248,10 @@ pub fn paks(path: String, a: &Path, b: &Path) -> PakDiff {
 		reordered: false,
 		entries: Vec::new(),
 	};
-	match (open(a), open(b)) {
+	progress.check()?;
+	let first = open(a);
+	progress.check()?;
+	match (first, open(b)) {
 		(Ok(x), Ok(y)) => {
 			let none: &[Entry] = &[];
 			diff_entries(
@@ -240,15 +260,21 @@ pub fn paks(path: String, a: &Path, b: &Path) -> PakDiff {
 				y.as_ref().map_or(none, |r| r.entries()),
 				x.is_none(),
 				y.is_none(),
+				progress,
 			)
 		}
-		(Err(e), _) => blank(PakStatus::Unreadable(format!("the first cannot be read: {e}"))),
-		(_, Err(e)) => blank(PakStatus::Unreadable(format!("the second cannot be read: {e}"))),
+		(Err(e), _) => Ok(blank(PakStatus::Unreadable(format!("the first cannot be read: {e}")))),
+		(_, Err(e)) => Ok(blank(PakStatus::Unreadable(format!("the second cannot be read: {e}")))),
 	}
 }
 
 /// Two archives, or two folders of archives.
 pub fn trees(a: &Path, b: &Path) -> Result<Report> {
+	trees_with_progress(a, b, &Progress::default())
+}
+
+pub fn trees_with_progress(a: &Path, b: &Path, progress: &Progress) -> Result<Report> {
+	progress.check()?;
 	if a.is_file() && b.is_file() {
 		let name = |p: &Path| {
 			p.file_name()
@@ -261,12 +287,12 @@ pub fn trees(a: &Path, b: &Path) -> Result<Report> {
 			format!("{} / {}", name(a), name(b))
 		};
 		return Ok(Report {
-			paks: vec![paks(path, a, b)],
+			paks: vec![compare_pair(path, a, b, progress)?],
 		});
 	}
 	// Archive paths matched without regard to case: `effects_Meshes.pak` is the client's `Effects_Meshes.pak`.
 	let list = |root: &Path| -> Result<BTreeMap<String, PathBuf>> {
-		Ok(tree::find_paks(root)?
+		Ok(tree::find_paks_with_progress(root, progress)?
 			.into_iter()
 			.map(|rel| (rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase(), rel))
 			.collect())
@@ -278,9 +304,11 @@ pub fn trees(a: &Path, b: &Path) -> Result<Report> {
 	let shown = |rel: &PathBuf| rel.to_string_lossy().replace('\\', "/");
 	let mut out = Vec::new();
 	for key in keys {
+		progress.check()?;
+		progress.set_current(key);
 		match (la.get(key), lb.get(key)) {
 			(Some(x), Some(y)) => {
-				let diff = paks(shown(y), &a.join(x), &b.join(y));
+				let diff = compare_pair(shown(y), &a.join(x), &b.join(y), progress)?;
 				// Two files that are both no archive: another program's .pak, or two placeholders. Nothing to say.
 				if diff.first_empty && diff.second_empty {
 					continue;
@@ -336,10 +364,26 @@ mod tests {
 	}
 
 	#[test]
+	fn cancellation_precedes_directory_access() {
+		let progress = Progress::default();
+		progress.cancel();
+		let path = Path::new("not-a-client");
+		assert!(matches!(by_key(&[entry("a", 1, 1)], &progress), Err(Error::Cancelled)));
+		assert!(matches!(
+			trees_with_progress(path, path, &progress),
+			Err(Error::Cancelled)
+		));
+		assert!(matches!(
+			crate::optimize::overrides(path, &progress),
+			Err(Error::Cancelled)
+		));
+	}
+
+	#[test]
 	fn names_match_without_case() {
 		let a = [entry("Data/A.xml", 10, 1), entry("b.dds", 5, 2)];
 		let b = [entry("data/a.XML", 10, 1), entry("b.dds", 5, 3), entry("c.dds", 1, 4)];
-		let d = diff_entries("x.pak".into(), &a, &b, false, false);
+		let d = diff_entries("x.pak".into(), &a, &b, false, false, &Progress::default()).unwrap();
 		assert_eq!(d.status, PakStatus::Differs);
 		assert_eq!(d.count(Change::Changed), 1);
 		assert_eq!(d.count(Change::OnlySecond), 1);
@@ -351,17 +395,27 @@ mod tests {
 	fn same_and_reordered() {
 		let a = [entry("a", 1, 1), entry("b", 2, 2)];
 		let b = [entry("b", 2, 2), entry("a", 1, 1)];
-		assert_eq!(diff_entries("x".into(), &a, &a, false, false).status, PakStatus::Same);
-		let d = diff_entries("x".into(), &a, &b, false, false);
+		assert_eq!(
+			diff_entries("x".into(), &a, &a, false, false, &Progress::default())
+				.unwrap()
+				.status,
+			PakStatus::Same
+		);
+		let d = diff_entries("x".into(), &a, &b, false, false, &Progress::default()).unwrap();
 		assert!(d.reordered && d.entries.is_empty() && d.status == PakStatus::Differs);
 	}
 
 	#[test]
 	fn placeholder_counts_as_empty() {
 		let b = [entry("a", 1, 1)];
-		let d = diff_entries("x".into(), &[], &b, true, false);
+		let d = diff_entries("x".into(), &[], &b, true, false, &Progress::default()).unwrap();
 		assert!(d.first_empty);
 		assert_eq!(d.count(Change::OnlySecond), 1);
-		assert!(Report { paks: vec![d] }.lines(false).iter().any(|l| l.contains("not an archive")));
+		assert!(
+			Report { paks: vec![d] }
+				.lines(false)
+				.iter()
+				.any(|l| l.contains("not an archive"))
+		);
 	}
 }

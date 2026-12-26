@@ -116,15 +116,21 @@ pub fn scan_roots(client: &Path) -> Vec<PathBuf> {
 
 /// Archives under `dir` in the order the client opens them.
 pub fn opening_order(dir: &Path) -> Result<Vec<PathBuf>> {
+	scan(dir, &Progress::default())
+}
+
+fn scan(dir: &Path, progress: &Progress) -> Result<Vec<PathBuf>> {
+	progress.check()?;
 	let mut out = Vec::new();
-	walk(dir, &mut out)?;
+	walk(dir, &mut out, progress)?;
 	Ok(out)
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn walk(dir: &Path, out: &mut Vec<PathBuf>, progress: &Progress) -> Result<()> {
 	let mut paks = Vec::new();
 	let mut subdirs = Vec::new();
 	for e in fs::read_dir(dir)? {
+		progress.check()?;
 		let e = e?;
 		let t = e.file_type()?;
 		if t.is_dir() {
@@ -142,7 +148,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 	subdirs.sort_by_key(|p| p.file_name().unwrap().to_string_lossy().to_uppercase());
 	out.extend(paks);
 	for d in subdirs {
-		walk(&d, out)?;
+		walk(&d, out, progress)?;
 	}
 	Ok(())
 }
@@ -185,15 +191,22 @@ type Holder = (usize, (u32, u32));
 
 /// Every pair of archives under `root` where the later one hides files of the earlier one with other content, in
 /// opening order. Identical copies are left out: which one loads makes no difference.
-fn overrides_in(root: &Path, readers: &HashMap<PathBuf, PakReader>) -> Result<Vec<Override>> {
-	let order: Vec<PathBuf> = opening_order(root)?
-		.into_iter()
-		.filter(|p| readers.contains_key(p))
+fn overrides_in(
+	order: &[PathBuf],
+	root: &Path,
+	readers: &HashMap<PathBuf, PakReader>,
+	progress: &Progress,
+) -> Result<Vec<Override>> {
+	progress.check()?;
+	let order: Vec<&PathBuf> = order
+		.iter()
+		.filter(|p| readers.contains_key(*p))
 		.collect();
 	// Every name with the archives holding it, in opening order, and the content each one has.
 	let mut holders: HashMap<Vec<u8>, Vec<Holder>> = HashMap::new();
 	for (i, p) in order.iter().enumerate() {
-		let reader = &readers[p];
+		progress.check()?;
+		let reader = &readers[*p];
 		for (k, e) in keys(reader, p.parent().unwrap(), root) {
 			let e = &reader.entries()[e];
 			holders.entry(k).or_default().push((i, (e.crc, e.size)));
@@ -202,6 +215,7 @@ fn overrides_in(root: &Path, readers: &HashMap<PathBuf, PakReader>) -> Result<Ve
 	// (hidden, winner) -> files, smallest name as the example
 	let mut pairs: HashMap<(usize, usize), (usize, Vec<u8>)> = HashMap::new();
 	for (k, hs) in holders {
+		progress.check()?;
 		let &(winner, loaded) = hs.last().unwrap();
 		for &(h, content) in &hs[..hs.len() - 1] {
 			if content == loaded {
@@ -230,18 +244,25 @@ fn overrides_in(root: &Path, readers: &HashMap<PathBuf, PakReader>) -> Result<Ve
 /// Archive pairs where a later archive hides files of an earlier one, in every folder the client scans (or in
 /// `client` itself when it is not a client folder).
 pub fn overrides(client: &Path, progress: &Progress) -> Result<Vec<Override>> {
+	progress.check()?;
 	let mut roots = scan_roots(client);
 	if roots.is_empty() {
 		roots.push(client.to_path_buf());
 	}
 	let mut out = Vec::new();
 	for root in &roots {
-		let readers: HashMap<PathBuf, PakReader> = opening_order(root)?
-			.into_par_iter()
-			.filter_map(|p| PakReader::open(&p).ok().map(|r| (p, r)))
+		let order = scan(root, progress)?;
+		let readers: HashMap<PathBuf, PakReader> = order
+			.par_iter()
+			.filter_map(|p| {
+				if progress.cancelled() {
+					return None;
+				}
+				PakReader::open(p).ok().map(|r| (p.clone(), r))
+			})
 			.collect();
 		progress.set_current(root.display().to_string());
-		out.extend(overrides_in(root, &readers)?);
+		out.extend(overrides_in(&order, root, &readers, progress)?);
 	}
 	Ok(out)
 }
@@ -283,7 +304,7 @@ fn must_stay(client: &Path, pak: &Path) -> bool {
 /// Checks that the archive's entries decode: three spread over it are read and their CRC checked. Some clients ship
 /// archives whose data is encrypted beyond the usual scrambling and decrypted by their own code; such an archive can
 /// be neither recompressed nor moved into a volume, since nobody knows whether its decryption depends on its name.
-fn probe(reader: &PakReader, codecs: &CodecPool) -> Result<()> {
+fn probe(reader: &PakReader, codecs: &CodecPool, progress: &Progress) -> Result<()> {
 	let files: Vec<&Entry> = reader.entries().iter().filter(|e| !e.is_dir() && e.size > 0).collect();
 	if files.is_empty() {
 		return Ok(());
@@ -291,6 +312,7 @@ fn probe(reader: &PakReader, codecs: &CodecPool) -> Result<()> {
 	codecs.with(|codec| {
 		let mut buf = Vec::new();
 		for i in [0, files.len() / 2, files.len() - 1] {
+			progress.check()?;
 			reader.read_into(files[i], codec, &mut buf)?;
 		}
 		Ok(())
@@ -298,13 +320,14 @@ fn probe(reader: &PakReader, codecs: &CodecPool) -> Result<()> {
 }
 
 /// Archives under `Levels/<map>` for every map but `Common` (which is scanned): they load with their map.
-fn level_archives(client: &Path) -> Result<Vec<PathBuf>> {
+fn level_archives(client: &Path, progress: &Progress) -> Result<Vec<PathBuf>> {
 	let Some(levels) = resolve(client, "Levels") else {
 		return Ok(Vec::new());
 	};
 	let mut out = Vec::new();
 	let mut maps = Vec::new();
 	for e in fs::read_dir(&levels)? {
+		progress.check()?;
 		let e = e?;
 		let p = e.path();
 		if e.file_type()?.is_dir() {
@@ -318,7 +341,7 @@ fn level_archives(client: &Path) -> Result<Vec<PathBuf>> {
 	out.sort();
 	maps.sort();
 	for m in maps {
-		walk(&m, &mut out)?;
+		walk(&m, &mut out, progress)?;
 	}
 	Ok(out)
 }
@@ -331,42 +354,48 @@ pub fn plan(
 	fixed: &HashSet<PathBuf>,
 ) -> Result<Plan> {
 	let order = opening_order(root)?;
+	plan_in(client, root, &order, readers, fixed, &Progress::default())
+}
+
+fn plan_in(
+	client: &Path,
+	root: &Path,
+	order: &[PathBuf],
+	readers: &HashMap<PathBuf, PakReader>,
+	fixed: &HashSet<PathBuf>,
+	progress: &Progress,
+) -> Result<Plan> {
+	progress.check()?;
 	// Files that are not archives (an empty data.pak, say) stay where they are and hold no names.
 	let mut stay: Vec<bool> = order
 		.iter()
+		.take_while(|_| !progress.cancelled())
 		.map(|p| must_stay(client, p) || !readers.contains_key(p) || fixed.contains(p))
 		.collect();
 	let key_sets: Vec<Vec<(Vec<u8>, usize)>> = order
 		.iter()
+		.take_while(|_| !progress.cancelled())
 		.map(|p| {
 			readers
 				.get(p)
 				.map_or_else(Vec::new, |r| keys(r, p.parent().unwrap(), root))
 		})
 		.collect();
-	loop {
-		// The last opener of every name, and which archives that stay hold it.
-		let mut winner: HashMap<&[u8], usize> = HashMap::new();
-		for (i, ks) in key_sets.iter().enumerate() {
-			for (k, _) in ks {
-				winner.insert(k, i);
-			}
+	progress.check()?;
+	let mut winner: HashMap<&[u8], usize> = HashMap::new();
+	for (i, ks) in key_sets.iter().enumerate() {
+		progress.check()?;
+		for (k, _) in ks {
+			winner.insert(k, i);
 		}
-		let mut changed = false;
-		for (i, ks) in key_sets.iter().enumerate() {
-			if !stay[i] {
-				continue;
-			}
+	}
+	// A winner can only force a later archive to stay, so one pass in opening order suffices.
+	for (i, ks) in key_sets.iter().enumerate() {
+		progress.check()?;
+		if stay[i] {
 			for (k, _) in ks {
-				let w = winner[&k[..]];
-				if w > i && !stay[w] {
-					stay[w] = true;
-					changed = true;
-				}
+				stay[winner[&k[..]]] = true;
 			}
-		}
-		if !changed {
-			break;
 		}
 	}
 	let rel = |p: &PathBuf| p.trim_prefix(client).to_path_buf();
@@ -399,12 +428,18 @@ pub type Changes = Vec<(Vec<u8>, (u32, u32), (u32, u32))>;
 
 /// The entries of one plan's volumes, in opening order with later archives replacing earlier ones, each keeping
 /// the first position its name had.
-fn picks<'a>(client: &Path, plan: &Plan, readers: &'a HashMap<PathBuf, PakReader>) -> Result<Vec<Pick<'a>>> {
+fn picks<'a>(
+	client: &Path,
+	plan: &Plan,
+	readers: &'a HashMap<PathBuf, PakReader>,
+	progress: &Progress,
+) -> Result<Vec<Pick<'a>>> {
 	let root = client.join(&plan.root);
 	// Entries in opening order with later archives replacing earlier ones, keeping the first position.
 	let mut slot: HashMap<Vec<u8>, usize> = HashMap::new();
 	let mut picks: Vec<Pick> = Vec::new();
 	for rel in &plan.merged {
+		progress.check()?;
 		let path = client.join(rel);
 		let reader = &readers[&path];
 		let bind = path.parent().unwrap().strip_prefix(&root).unwrap_or(Path::new(""));
@@ -449,7 +484,7 @@ pub fn build(
 	opts: &OptimizeOptions,
 	progress: &Progress,
 ) -> Result<(Vec<PathBuf>, Changes)> {
-	let picks = picks(client, plan, readers)?;
+	let picks = picks(client, plan, readers, progress)?;
 	let out_dir = out.join(&plan.root);
 	fs::create_dir_all(&out_dir)?;
 	// Volume boundaries first, so all volumes go through one pipeline: work on the next volume keeps the pool busy
@@ -480,6 +515,7 @@ pub fn build(
 }
 
 fn prepare<'a>(p: &Pick<'a>, codecs: &CodecPool, opts: &OptimizeOptions, progress: &Progress) -> Result<Prepared<'a>> {
+	progress.check()?;
 	let name = names::to_text(&p.name);
 	let is_xml = xml::is_xml_name(&name);
 	let (form, decrypt) = match opts.html {
@@ -599,9 +635,10 @@ fn write_volumes(
 type Resolution = HashMap<Vec<u8>, (u32, u32)>;
 
 /// What every name resolves to, (CRC, size), for archives opened in this order, each bound to its folder.
-fn resolve_names(root: &Path, opened: &[(PathBuf, PathBuf)]) -> Result<Resolution> {
+fn resolve_names(root: &Path, opened: &[(PathBuf, PathBuf)], progress: &Progress) -> Result<Resolution> {
 	let mut map = HashMap::new();
 	for (pak, bind) in opened {
+		progress.check()?;
 		let reader = match PakReader::open(pak) {
 			Ok(r) => r,
 			Err(Error::NotArchive) => continue,
@@ -705,6 +742,7 @@ pub fn optimize(
 	opts: &OptimizeOptions,
 	progress: &Progress,
 ) -> Result<Outcome> {
+	progress.check()?;
 	if !(MIN_VOLUME_SIZE..=crate::pak::MAX_ARCHIVE_SIZE).contains(&opts.volume_size) {
 		return Err(Error::Format("a volume must be between 50 MB and 4 GB".into()));
 	}
@@ -723,13 +761,17 @@ pub fn optimize(
 	}
 	let roots = scan_roots(client);
 	let mut all = Vec::new();
-	for r in &roots {
-		all.extend(opening_order(r)?);
+	let mut ranges = Vec::new();
+	for root in &roots {
+		let start = all.len();
+		all.extend(scan(root, progress)?);
+		ranges.push((root, start..all.len()));
 	}
 	progress.set_current("reading archive directories");
 	let opened: Vec<Result<(PathBuf, PakReader)>> = all
 		.par_iter()
 		.map(|p| {
+			progress.check()?;
 			PakReader::open(p)
 				.map(|r| (p.clone(), r))
 				.map_err(|e| Error::Format(format!("{}: {e}", p.display())))
@@ -737,6 +779,7 @@ pub fn optimize(
 		.collect();
 	let mut readers = HashMap::new();
 	for (p, r) in all.iter().zip(opened) {
+		progress.check()?;
 		match r {
 			Ok((p, r)) => {
 				readers.insert(p, r);
@@ -752,8 +795,9 @@ pub fn optimize(
 	let probes = CodecPool::new(0);
 	let mut undecodable: Vec<(PathBuf, String)> = readers
 		.par_iter()
-		.filter_map(|(p, r)| probe(r, &probes).err().map(|e| (p.clone(), e.to_string())))
+		.filter_map(|(p, r)| probe(r, &probes, progress).err().map(|e| (p.clone(), e.to_string())))
 		.collect();
+	progress.check()?;
 	undecodable.sort();
 	for (p, e) in &undecodable {
 		progress.warn(format!(
@@ -769,14 +813,14 @@ pub fn optimize(
 		recompressed: Vec::new(),
 		recompressed_bytes: (0, 0),
 	};
-	for r in &roots {
-		for o in overrides_in(r, &readers)? {
+	for (r, range) in &ranges {
+		for o in overrides_in(&all[range.clone()], r, &readers, progress)? {
 			progress.warn(override_text(client, &o));
 		}
 	}
-	let plans: Vec<Plan> = roots
+	let plans: Vec<Plan> = ranges
 		.iter()
-		.map(|r| plan(client, r, &readers, &fixed))
+		.map(|(r, range)| plan_in(client, r, &all[range.clone()], &readers, &fixed, progress))
 		.collect::<Result<_>>()?;
 	let plans: Vec<Plan> = plans.into_iter().filter(|p| p.merged.len() > 1).collect();
 	// Everything not merged, to be recompressed in place, with readers taken now so the totals are known.
@@ -790,7 +834,8 @@ pub fn optimize(
 			.iter()
 			.filter(|p| !merged.contains(*p))
 			.cloned()
-			.chain(level_archives(client)?)
+			.chain(level_archives(client, progress)?)
+			.take_while(|_| !progress.cancelled())
 			.filter(|p| !fixed.contains(p) && !is_signed(p) && !is_volume(p));
 		for p in candidates {
 			if !readers.contains_key(&p) {
@@ -811,7 +856,7 @@ pub fn optimize(
 	progress.archives_total.store((plans.len() + rest.len()) as u64, Relaxed);
 	// The whole run's size up front, so the percentage and the time left do not jump back at every folder.
 	for plan in &plans {
-		let (files, bytes) = totals(&picks(client, plan, &readers)?);
+		let (files, bytes) = totals(&picks(client, plan, &readers, progress)?);
 		progress.add_total(files, bytes);
 	}
 	for r in rest.iter().map(|p| &readers[p]) {
@@ -824,12 +869,14 @@ pub fn optimize(
 	if let Some(backup) = apply {
 		let merged = plans.iter().flat_map(|plan| plan.merged.iter().map(PathBuf::as_path));
 		for rel in merged.chain(rest.iter().map(|path| path.trim_prefix(client))) {
+			progress.check()?;
 			let dst = backup.join(rel);
 			if dst.try_exists()? {
 				return Err(Error::Format(format!("{} already exists in the backup", dst.display())));
 			}
 		}
 	}
+	progress.check()?;
 	fs::create_dir_all(list_dir)?;
 	// Another run may have claimed this folder while the archives were being scanned.
 	let mut list = fs::File::create_new(list_path)?;
@@ -840,12 +887,16 @@ pub fn optimize(
 		}
 		let root = client.join(&plan.root);
 		progress.set_current(plan.root.display().to_string());
-		let before = resolve_names(&root, &bound(opening_order(&root)?))?;
+		let before = resolve_names(&root, &bound(scan(&root, progress)?), progress)?;
 		let (volumes, changes) = build(client, plan, &readers, out, opts, progress)?;
 		// The new layout: the volumes first, bound to the folder's top, then whatever stays, in its order.
 		let mut layout: Vec<(PathBuf, PathBuf)> = volumes.iter().map(|v| (v.clone(), root.clone())).collect();
 		layout.extend(bound(plan.kept.iter().map(|k| client.join(k))));
-		let after = resolve_names(&root, &layout)?;
+		let after = resolve_names(&root, &layout, progress).inspect_err(|_| {
+			for volume in &volumes {
+				let _ = fs::remove_file(volume);
+			}
+		})?;
 		// What the names should resolve to: as before, except content the volumes changed on purpose, where the
 		// volume is the winner (no archive that stays holds the name).
 		let kept_names: HashSet<Vec<u8>> = plan
@@ -867,10 +918,11 @@ pub fn optimize(
 			consistent &= before.get(key) == Some(old);
 			expected.insert(key.clone(), *new);
 		}
-		if !consistent || expected != after {
+		if progress.cancelled() || !consistent || expected != after {
 			for v in &volumes {
 				let _ = fs::remove_file(v);
 			}
+			progress.check()?;
 			return Err(Error::Format(format!(
 				"{}: names would resolve differently after merging, this folder was left as it was",
 				plan.root.display()
@@ -1106,6 +1158,10 @@ mod tests {
 		write_pak(&a, "a.txt", b"first", 0);
 		write_pak(&client.join("Data/b.pak"), "b.txt", b"second", 0);
 		let original = fs::read(&a).unwrap();
+		let progress = Progress::default();
+		progress.cancel();
+		assert!(matches!(optimize(&client, &client, Some(&backup), &opts, &progress), Err(Error::Cancelled)));
+		assert!(!backup.exists());
 		let apply = || optimize(&client, &client, Some(&backup), &opts, &Progress::default());
 		let existing = backup.join("Data/a.pak");
 		write_pak(&existing, "other.txt", b"previous", 0);

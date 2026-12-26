@@ -9,7 +9,7 @@ use aionpak_commons::progress::Progress;
 use aionpak_commons::xml;
 use crate::browse::{self, Stored};
 use crate::edit;
-use aionpak_commons::{compare, optimize, tree, verify};
+use aionpak_commons::{Error, compare, optimize, tree, verify};
 use rayon::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,6 +27,7 @@ pub enum JobKind {
 	Pak,
 	Compare,
 	Optimize,
+	Undo,
 	Search,
 	Edit,
 }
@@ -129,14 +130,18 @@ impl Job {
 
 fn spawn<F>(kind: JobKind, title: impl Into<String>, base: Option<PathBuf>, work: F) -> Job
 where
-	F: FnOnce(Arc<Progress>) -> Result<String, String> + Send + 'static,
+	F: FnOnce(Arc<Progress>) -> Result<String, Error> + Send + 'static,
 {
 	let title = title.into();
 	let progress = Arc::new(Progress::default());
 	let (sender, events) = mpsc::channel();
 	let worker_progress = Arc::clone(&progress);
 	thread::spawn(move || {
-		let result = work(worker_progress);
+		let result = match work(worker_progress) {
+			Err(Error::Cancelled) if kind != JobKind::Edit => Ok("cancelled".to_owned()),
+			Err(error) => Err(error.to_string()),
+			Ok(summary) => Ok(summary),
+		};
 		let _ = sender.send(JobEvent::Done(result));
 	});
 	Job {
@@ -171,7 +176,7 @@ pub fn verify_path(path: PathBuf, deep: bool) -> Job {
 	}
 	let label = path.display().to_string();
 	spawn(JobKind::Verify, format!("checking {label}"), None, move |progress| {
-		let reader = PakReader::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+		let reader = PakReader::open(&path).map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
 		let (files, bytes) = file_totals(&reader);
 		progress.add_total(files, bytes);
 		progress.archives_total.store(1, Relaxed);
@@ -192,10 +197,10 @@ pub fn verify_path(path: PathBuf, deep: bool) -> Job {
 pub fn verify_folder(root: PathBuf, deep: bool) -> Job {
 	let title = format!("checking {}", root.display());
 	spawn(JobKind::Verify, title, Some(root.clone()), move |progress| {
-		let paks = tree::find_paks(&root).map_err(|e| e.to_string())?;
+		let paks = tree::find_paks_with_progress(&root, &progress)?;
 		verify::archives(&root, &paks, deep, &progress);
 		// A file the client never loads because a later archive has another copy is a warning, as in the CLI.
-		for over in optimize::overrides(&root, &progress).map_err(|e| e.to_string())? {
+		for over in optimize::overrides(&root, &progress)? {
 			progress.warn(optimize::override_text(&root, &over));
 		}
 		let errors = progress.error_count();
@@ -333,15 +338,21 @@ pub fn update_entry(update: edit::Update, open: Option<std::sync::Weak<PakReader
 	let title = format!("updating {} in {}", update.origin.file_name(), update.origin.archive_name());
 	spawn(JobKind::Edit, title, None, move |progress| {
 		let origin = &update.origin;
-		let edited = std::fs::read(&origin.file).map_err(|e| format!("{}: {e}", origin.file.display()))?;
+		let edited = std::fs::read(&origin.file).map_err(|e| Error::Format(format!("{}: {e}", origin.file.display())))?;
 		let edited_crc = edit::crc(&edited);
-		let data = origin.encode(edited)?;
+		let data = origin.encode(edited).map_err(Error::Format)?;
 		let deadline = Instant::now() + std::time::Duration::from_secs(5);
 		while open.as_ref().is_some_and(|reader| reader.strong_count() != 0) && Instant::now() < deadline {
+			if progress.cancelled() {
+				return Err(Error::Cancelled);
+			}
 			thread::sleep(std::time::Duration::from_millis(20));
 		}
 		let stored = ops::replace_entry(&origin.archive, origin.index, &origin.name, update.stored, data, &progress)
-			.map_err(|e| format!("{}: {e}", origin.archive.display()))?;
+			.map_err(|e| match e {
+				Error::Cancelled => e,
+				_ => Error::Format(format!("{}: {e}", origin.archive.display())),
+			})?;
 		*update.written.lock().unwrap() = Some(edit::Written {
 			stored,
 			edited: edited_crc,
@@ -360,7 +371,7 @@ pub struct ConvertSpec {
 pub fn convert(spec: ConvertSpec) -> Job {
 	let title = format!("converting {}", spec.input.display());
 	spawn(JobKind::Convert, title, None, move |progress| {
-		ops::convert(&spec.input, spec.out.as_deref(), spec.mode, &progress).map_err(|e| e.to_string())?;
+		ops::convert(&spec.input, spec.out.as_deref(), spec.mode, &progress)?;
 		if progress.cancelled() {
 			return Ok("cancelled".to_owned());
 		}
@@ -396,10 +407,10 @@ pub fn pak(spec: PakSpec) -> Job {
 			html: Some(spec.html),
 		};
 		if spec.repack {
-			tree::repack_tree(&spec.dir, &spec.out, &options, &progress).map_err(|e| e.to_string())?;
+			tree::repack_tree(&spec.dir, &spec.out, &options, &progress)?;
 		} else {
 			progress.archives_total.store(1, Relaxed);
-			ops::pak(&spec.dir, &spec.out, &options, &progress).map_err(|e| e.to_string())?;
+			ops::pak(&spec.dir, &spec.out, &options, &progress)?;
 			progress.archives_done.store(1, Relaxed);
 		}
 		if progress.cancelled() {
@@ -416,7 +427,7 @@ pub fn compare(first: PathBuf, second: PathBuf, slot: crate::compare_view::Slot)
 	let title = format!("comparing {} with {}", first.display(), second.display());
 	spawn(JobKind::Compare, title, None, move |progress| {
 		progress.set_current("comparing the file lists");
-		let report = compare::trees(&first, &second).map_err(|e| e.to_string())?;
+		let report = compare::trees_with_progress(&first, &second, &progress)?;
 		for pak in &report.paks {
 			if let compare::PakStatus::Unreadable(why) = &pak.status {
 				progress.error(format!("{}: {why}", pak.path));
@@ -471,12 +482,12 @@ pub fn search(
 			slot.groups.push(crate::search_view::Group { archive, label: label.to_owned(), hits });
 		};
 		if source.is_dir() {
-			let paks = tree::find_paks(&source).map_err(|e| e.to_string())?;
+			let paks = tree::find_paks_with_progress(&source, &progress)?;
 			search::archives(&source, &paks, &query, filter, &progress, &mut |label, hits| {
 				found(source.join(label), label, hits)
 			});
 		} else {
-			let reader = PakReader::open(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+			let reader = PakReader::open(&source).map_err(|e| Error::Format(format!("{}: {e}", source.display())))?;
 			let (files, bytes) = ops::totals(&reader, filter);
 			progress.add_total(files, bytes);
 			progress.archives_total.store(1, Relaxed);
@@ -524,7 +535,9 @@ pub fn optimize(spec: OptimizeSpec) -> Job {
 		OptimizeMode::Apply { .. } => format!("applying volumes to {}", spec.client.display()),
 		OptimizeMode::Undo { .. } => format!("undoing in {}", spec.client.display()),
 	};
-	spawn(JobKind::Optimize, title, Some(spec.client.clone()), move |progress| {
+	// Undo must finish restoring the originals once it starts deleting volumes.
+	let kind = if matches!(spec.mode, OptimizeMode::Undo { .. }) { JobKind::Undo } else { JobKind::Optimize };
+	spawn(kind, title, Some(spec.client.clone()), move |progress| {
 		let OptimizeSpec {
 			client,
 			mode,
@@ -536,7 +549,7 @@ pub fn optimize(spec: OptimizeSpec) -> Job {
 			recompress_rest,
 		} = spec;
 		if let OptimizeMode::Undo { backup } = &mode {
-			let (deleted, restored) = optimize::undo(&client, backup, &progress).map_err(|e| e.to_string())?;
+			let (deleted, restored) = optimize::undo(&client, backup, &progress)?;
 			return Ok(format!("{deleted} volumes deleted, {restored} archives moved back"));
 		}
 		let options = optimize::OptimizeOptions {
@@ -558,8 +571,7 @@ pub fn optimize(spec: OptimizeSpec) -> Job {
 			}
 			OptimizeMode::Undo { .. } => unreachable!("handled above"),
 		};
-		let outcome =
-			optimize::optimize(&client, &target, backup.as_deref(), &options, &progress).map_err(|e| e.to_string())?;
+		let outcome = optimize::optimize(&client, &target, backup.as_deref(), &options, &progress)?;
 		if progress.cancelled() {
 			return Ok("cancelled".to_owned());
 		}
