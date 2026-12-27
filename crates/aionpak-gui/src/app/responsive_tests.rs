@@ -5,7 +5,7 @@ use aionpak_commons::pak::{Codec, Flavor, PakWriter, WriteEntry};
 use egui::{FontFamily, FontId, Rect, Vec2};
 use std::fs;
 
-fn fixture(label: &str, entries: &[(&str, &[u8])]) -> PathBuf {
+pub(super) fn fixture(label: &str, entries: &[(&str, &[u8])]) -> PathBuf {
 	let path = std::env::temp_dir().join(format!("aionpak-{label}-{}.pak", std::process::id()));
 	let mut writer = PakWriter::new(Vec::new(), Flavor::Aion);
 	let mut codec = Codec::new(1);
@@ -165,6 +165,7 @@ fn reveal_replaces_a_previous_load_and_survives_an_ignored_drop() {
 	let (send, receiver) = std::sync::mpsc::channel();
 	shell.loading = Some(Loading {
 		path: "previous.pak".into(),
+		folder: None,
 		reveal: None,
 		receiver,
 	});
@@ -920,5 +921,53 @@ fn search_keeps_one_limit_across_archive_batches() {
 		assert_eq!(*lines, if i == 64 { 1 } else { 2 });
 	}
 	fs::remove_dir_all(root).unwrap();
+	fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn adding_a_file_reopens_the_same_folder() {
+	let ctx = egui::Context::default();
+	let mut shell = Shell::new(&ctx, Settings { reopen: false, ..Settings::default() }, None);
+	let path = fixture("drop-commit", &[("Data/one", b"1")]);
+	let source = path.with_extension("txt");
+	fs::write(&source, b"added").unwrap();
+	shell.section = Section::Browse;
+	shell.archive = Some(browse::load(&path).unwrap());
+	shell.set_folder("data/".into());
+	shell.take_dropped(&ctx, vec![source.clone()]);
+	let deadline = Instant::now() + Duration::from_secs(10);
+	let mut click = None;
+	while shell.add_dialog.is_some() {
+		assert!(Instant::now() < deadline, "Add dialog never completed");
+		let mut input = egui::RawInput::default();
+		if let Some(pos) = click.take() {
+			input.events.push(egui::Event::PointerMoved(pos));
+			for pressed in [true, false] {
+				input.events.push(egui::Event::PointerButton {
+					pos,
+					button: egui::PointerButton::Primary,
+					pressed,
+					modifiers: Modifiers::NONE,
+				});
+			}
+		}
+		let mut output = ctx.run_ui(input, |ui| shell.show_add_dialog(ui.ctx(), &theme::pal(ui.ctx())));
+		output.textures_delta.clear();
+		click = output.shapes.iter().find_map(|s| match &s.shape {
+			egui::Shape::Text(t) if t.galley.text() == "Add" => Some(t.pos + t.galley.size() * 0.5),
+			_ => None,
+		});
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	while shell.busy() || shell.loading.is_some() {
+		assert!(Instant::now() < deadline);
+		shell.poll(&ctx);
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	assert_eq!(shell.folder_key, "data/");
+	assert_eq!(shell.archive.as_ref().unwrap().rows[1].name, format!("Data/{}", source.file_name().unwrap().to_string_lossy()));
+	drop(shell);
+	fs::remove_file(source).unwrap();
+	fs::remove_file(path.with_extension("pak.bak")).unwrap();
 	fs::remove_file(path).unwrap();
 }

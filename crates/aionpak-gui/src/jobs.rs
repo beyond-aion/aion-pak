@@ -30,6 +30,7 @@ pub enum JobKind {
 	Undo,
 	Search,
 	Edit,
+	Add,
 }
 
 pub enum JobEvent {
@@ -344,11 +345,7 @@ pub fn update_entry(update: edit::Update, open: Option<std::sync::Weak<PakReader
 		let edited_crc = edit::crc(&edited);
 		let data = origin.encode(edited).map_err(Error::Format)?;
 		progress.check()?;
-		let deadline = Instant::now() + std::time::Duration::from_secs(5);
-		while open.as_ref().is_some_and(|reader| reader.strong_count() != 0) && Instant::now() < deadline {
-			progress.check()?;
-			thread::sleep(std::time::Duration::from_millis(20));
-		}
+		wait_for_reader(open, &progress)?;
 		let stored = ops::replace_entry(&origin.archive, origin.index, &origin.name, update.stored, data, &progress)
 			.map_err(|e| match e {
 				Error::Cancelled => e,
@@ -597,5 +594,22 @@ pub fn optimize(spec: OptimizeSpec) -> Job {
 				outcome.replaced.len()
 			),
 		})
+	})
+}
+
+fn wait_for_reader(open: Option<std::sync::Weak<PakReader>>, progress: &Progress) -> aionpak_commons::Result<()> {
+	let deadline = Instant::now() + std::time::Duration::from_secs(5);
+	while open.as_ref().is_some_and(|reader| reader.strong_count() != 0) && Instant::now() < deadline {
+		progress.check()?;
+		thread::sleep(std::time::Duration::from_millis(20));
+	}
+	progress.check()
+}
+
+pub fn add_files(plan: ops::Addition, replace: bool, open: std::sync::Weak<PakReader>) -> Job {
+	spawn(JobKind::Add, "adding files to archive", None, move |progress| {
+		wait_for_reader(Some(open), &progress)?;
+		let count = plan.apply(replace, &progress)?;
+		Ok(format!("{count} files written to archive"))
 	})
 }

@@ -53,6 +53,12 @@ then offers to write it back into the archive, and keeps the archive as it was a
 You can also drag files and folders from Browse straight into a folder or onto the desktop (on Linux, in a Wayland
 session).
 
+With an archive open in **Browse**, drop files onto the window to add them to the current archive folder.
+For a folder or another `.pak`, choose **Open** to browse it or **Add to archive** to include it. Folders keep their
+names and subfolders. Files are stored as supplied, including XML and nested archives. **Replace** overwrites
+the listed entries, **Skip** adds only new files, and **Cancel** leaves the archive untouched. The first
+`.pak.bak` backup is kept.
+
 To find where something is defined, open **Search**, choose the client folder and type the text. Every line that
 has it is listed by archive and file; click one to see the file in Browse, or right-click it and choose
 **Open / Edit** to change it in your editor.

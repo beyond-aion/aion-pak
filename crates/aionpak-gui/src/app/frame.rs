@@ -156,7 +156,7 @@ impl Shell {
 }
 
 /// While files are dragged over the window, say what dropping them does.
-pub(super) fn drop_overlay(ui: &mut egui::Ui, section: Section) {
+pub(super) fn drop_overlay(ui: &mut egui::Ui, section: Section, archive: bool) {
 	let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
 	if !hovering {
 		return;
@@ -176,6 +176,7 @@ pub(super) fn drop_overlay(ui: &mut egui::Ui, section: Section) {
 			Section::Convert => "Drop an XML or HTML file, or a folder, to convert it",
 			Section::Pak => "Drop a folder to pack it",
 			Section::Optimize => "Drop the client folder",
+			Section::Browse if archive => "Drop to add files or open a .pak or folder",
 			Section::Browse | Section::Help | Section::Settings | Section::About => "Drop a .pak or a folder to open it",
 		},
 		FontId::new(20.0, FontFamily::Proportional),

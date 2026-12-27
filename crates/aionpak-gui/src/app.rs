@@ -1,5 +1,6 @@
 //! The shell: its state, input, jobs and the layout of the window. The parts of the window are in `app/`.
 
+mod add_dialog;
 mod contents;
 mod details;
 mod edit_dialog;
@@ -170,6 +171,7 @@ struct Opening {
 }
 
 struct Loading {
+	folder: Option<String>,
 	path: PathBuf,
 	reveal: Option<String>,
 	receiver: Receiver<Result<Archive, String>>,
@@ -191,6 +193,8 @@ pub struct Shell {
 	edits: edit::Edits,
 	/// Browse closed the archive for an update and has to open it again.
 	reopen_edited: bool,
+	add_dialog: Option<add_dialog::Dialog>,
+	adding: Option<(PathBuf, String)>,
 	/// What to go back to once an updated archive has loaded again: the screen and the filter.
 	reload: Option<(Section, String)>,
 	settings: Settings,
@@ -288,6 +292,8 @@ impl Shell {
 			dnd_hover: false,
 			edits: edit::Edits::default(),
 			reopen_edited: false,
+			add_dialog: None,
+			adding: None,
 			reload: None,
 			wants_out: None,
 			extract_bar: forms::ExtractBar::new(settings.out.clone()),
@@ -483,7 +489,7 @@ impl Shell {
 			let _ = sender.send(browse::load(&worker_path));
 			worker_ctx.request_repaint();
 		});
-		self.loading = Some(Loading { path, reveal, receiver });
+		self.loading = Some(Loading { path, reveal, receiver, folder: None });
 		self.open_error = None;
 	}
 
@@ -656,7 +662,7 @@ impl Shell {
 					ctx.request_repaint();
 				}
 				dnd::Event::Dropped(paths) => {
-					if self.extract_dialog.is_none() && !self.edit_dialog_open() {
+					if self.extract_dialog.is_none() && !self.edit_dialog_open() && self.add_dialog.is_none() {
 						self.take_dropped(ctx, paths);
 					}
 				}
@@ -771,7 +777,7 @@ impl Shell {
 			}
 		}
 		if let Some(result) = loaded
-			&& let Some(Loading { path, reveal, .. }) = self.loading.take()
+			&& let Some(Loading { path, reveal, folder, .. }) = self.loading.take()
 		{
 			let back = self.reload.take();
 			match result {
@@ -785,7 +791,7 @@ impl Shell {
 					));
 					let opened = archive.path.clone();
 					self.archive = Some(archive);
-					self.refilter();
+					self.set_folder(folder.unwrap_or_default());
 					if let Some(entry) = reveal
 						&& let Some(index) = self.archive.as_ref().and_then(|a| a.rows.iter().position(|row| row.name == entry))
 					{
@@ -873,6 +879,7 @@ impl Shell {
 			match kind {
 				JobKind::Verify => self.verify_report = std::mem::take(&mut self.job_problems),
 				JobKind::Compare => self.compare_view.take_result(),
+				JobKind::Add => self.add_finished(ctx, failed),
 				JobKind::Edit => {
 					let error = failed.then(|| self.job.as_ref().map(|job| job.summary.clone()).unwrap_or_default());
 					self.edit_saved(ctx, error, !failed && !cancelled);
@@ -906,6 +913,10 @@ impl Shell {
 				path.is_dir() || path.file_name().is_some_and(|n| aionpak_commons::xml::is_xml_name(&n.to_string_lossy()))
 			}),
 			Section::Pak | Section::Optimize => dropped.retain(|path| path.is_dir()),
+			Section::Browse if self.archive.is_some() && self.loading.is_none() => {
+				self.offer_add(ctx, dropped);
+				return;
+			}
 			Section::Browse | Section::Help | Section::Settings | Section::About => {
 				self.resolve(ctx, folder::Request::Drop(dropped), None);
 				return;
@@ -1061,7 +1072,7 @@ impl eframe::App for Shell {
 
 		self.poll(ui.ctx());
 		self.save_volume(ui.ctx());
-		if self.extract_dialog.is_none() && !self.edit_dialog_open() {
+		if self.extract_dialog.is_none() && !self.edit_dialog_open() && self.add_dialog.is_none() {
 			self.accept_drops(ui.ctx());
 			self.shortcuts(ui.ctx());
 		}
@@ -1102,8 +1113,12 @@ impl eframe::App for Shell {
 			});
 
 		self.show_extract_dialog(ui.ctx(), &pal);
-		self.show_edit_dialog(ui.ctx(), &pal);
-		drop_overlay(ui, self.section);
+		if self.add_dialog.is_some() {
+			self.show_add_dialog(ui.ctx(), &pal);
+		} else {
+			self.show_edit_dialog(ui.ctx(), &pal);
+		}
+		drop_overlay(ui, self.section, self.archive.is_some());
 		self.handed_drag |= resize_handles(ui);
 		window_border(ui);
 

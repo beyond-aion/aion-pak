@@ -1,5 +1,8 @@
 //! Extracting one archive into a folder and packing a folder into one archive.
 
+mod add;
+pub use add::Addition;
+
 use crate::error::{Error, Result};
 use crate::manifest::{self, Manifest, ManifestEntry, Source};
 use crate::names;
@@ -374,14 +377,16 @@ pub(crate) fn write_archive(
 	fill: impl FnOnce(&mut FileWriter) -> Result<()>,
 ) -> Result<()> {
 	let tmp = path.with_extension("pak.tmp");
+	let file = fs::File::create_new(&tmp)?;
 	let result = (|| {
-		let mut w = PakWriter::new(BufWriter::with_capacity(1 << 20, fs::File::create(&tmp)?), flavor);
+		let mut w = PakWriter::new(BufWriter::with_capacity(1 << 20, file), flavor);
 		fill(&mut w)?;
 		w.finish()?;
+		fs::rename(&tmp, path)?;
 		Ok(())
 	})();
 	match result {
-		Ok(()) => Ok(fs::rename(&tmp, path)?),
+		Ok(()) => Ok(()),
 		Err(e) => {
 			let _ = fs::remove_file(&tmp);
 			Err(e)
@@ -402,18 +407,23 @@ pub fn replace_entry(
 ) -> Result<u32> {
 	let new_crc = crc32fast::hash(&data);
 	let flavor = PakReader::open(path)?.flavor();
-	let mut backup = path.as_os_str().to_owned();
-	backup.push(".bak");
-	let backup = PathBuf::from(backup);
 	write_archive(path, flavor, |writer| {
 		// Opened in here, so the archive is closed again before the result replaces it.
 		let reader = PakReader::open(path)?;
 		let entries = reader.entries();
-		if !entries.get(index).is_some_and(|e| e.name_lossy() == name && e.crc == crc) {
-			return Err(Error::Format(format!("{name} has changed in the archive since it was opened for editing")));
+		if !entries
+			.get(index)
+			.is_some_and(|e| e.name_lossy() == name && e.crc == crc)
+		{
+			return Err(Error::Format(format!(
+				"{name} has changed in the archive since it was opened for editing"
+			)));
 		}
 		let new = Prepared::compress(data, &mut Codec::new(9), name)?;
-		progress.add_total(entries.len() as u64, entries.iter().map(|e| u64::from(e.compressed_size)).sum());
+		progress.add_total(
+			entries.len() as u64,
+			entries.iter().map(|e| u64::from(e.compressed_size)).sum(),
+		);
 		for (i, e) in entries.iter().enumerate() {
 			if progress.cancelled() {
 				return Err(Error::Cancelled);
@@ -425,24 +435,38 @@ pub fn replace_entry(
 				copied = Prepared::copy(&reader, e)?;
 				(&copied, e.time)
 			};
-			writer.add(&WriteEntry {
-				name: &e.name,
-				method: p.method,
-				crc: p.crc,
-				size: p.size,
-				prefix: p.head.as_slice(),
-				data: &p.data,
-				time,
-			})?;
+			p.write(writer, &e.name, time)?;
 			progress.advance(1, u64::from(e.compressed_size));
 		}
-		// A second name for the old file costs nothing: the new one takes the first name, not its data.
-		if !backup.exists() && fs::hard_link(path, &backup).is_err() {
-			fs::copy(path, &backup)?;
-		}
+		keep_backup(path)?;
 		Ok(())
 	})?;
 	Ok(new_crc)
+}
+
+fn keep_backup(path: &Path) -> Result<()> {
+	let mut backup = path.as_os_str().to_owned();
+	backup.push(".bak");
+	let backup = PathBuf::from(backup);
+	// A second name for the old file costs nothing: the new one takes the first name, not its data.
+	if !backup.exists() && fs::hard_link(path, &backup).is_err() {
+		fs::copy(path, &backup)?;
+	}
+	Ok(())
+}
+
+impl Prepared<'_> {
+	fn write(&self, writer: &mut FileWriter, name: &[u8], time: DosTime) -> Result<()> {
+		writer.add(&WriteEntry {
+			name,
+			method: self.method,
+			crc: self.crc,
+			size: self.size,
+			prefix: self.head.as_slice(),
+			data: &self.data,
+			time,
+		})
+	}
 }
 
 /// Entries of the archive a folder was extracted from, by name; names it holds twice are left out.
