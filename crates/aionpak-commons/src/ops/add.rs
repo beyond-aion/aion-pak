@@ -207,12 +207,24 @@ impl File {
 fn replacement(old: &[u8], name: &str, data: &[u8], source: &str) -> Result<xml::Encoded> {
 	let form = xml::detect(old);
 	if form == Form::Compiled {
-		// An already compiled replacement needs no round trip through text.
-		if xml::detect(data) == Form::Compiled {
-			xml::decode_view(data, source, Encoding::Utf8)?;
-			return xml::encode(data, form, name);
+		// The source name identifies encrypted input. Only the destination determines accepted formats.
+		if !xml::accepts(name, form) {
+			return Err(Error::Xml(format!(
+				"the client does not read this file {}",
+				form.name()
+			)));
 		}
-		return xml::encode(data, form, source);
+		match xml::detect(data) {
+			Form::Encrypted => {
+				let incoming = xml::decode_view(data, source, Encoding::Utf8)?;
+				return xml::encode(&incoming.text, form, name);
+			}
+			Form::Compiled => {
+				xml::decode_view(data, source, Encoding::Utf8)?;
+			}
+			_ => {}
+		}
+		return xml::encode(data, form, name);
 	}
 	let original = xml::decode_view(old, name, Encoding::Utf8)?;
 	let incoming = xml::decode_view(data, source, Encoding::Utf8)?;
@@ -236,6 +248,10 @@ mod tests {
 		let encrypted = xml::encode(b"<new/>", Form::Encrypted, name)?.data;
 		let converted = replacement(&compiled, name, &encrypted, name)?.data;
 		assert_eq!(converted, new);
+
+		assert!(replacement(&compiled, "leveldata.xml", &encrypted, name).is_err());
+		let renamed = replacement(&compiled, "other.xml", &encrypted, name)?.data;
+		assert_eq!(renamed, new);
 
 		let page = "quest.html";
 		let old = xml::encode(b"<br>old", Form::Encrypted, page)?.data;
