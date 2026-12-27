@@ -116,7 +116,7 @@ impl Shell {
 				State::Ready(plan) => {
 					let conflicts = plan.conflicts();
 					ui.label(format!(
-						"New files: {}     Already in archive: {}",
+						"New entries: {}     Already in archive: {}",
 						plan.new_count(),
 						conflicts.len()
 					));

@@ -11,6 +11,7 @@ pub struct Addition {
 	path: PathBuf,
 	snapshot: Vec<(Vec<u8>, u32)>,
 	new: Vec<File>,
+	empty_dirs: Vec<Vec<u8>>,
 	replace: HashMap<usize, File>,
 	conflicts: Vec<String>,
 }
@@ -38,6 +39,7 @@ impl Addition {
 			path: path.into(),
 			snapshot,
 			new: vec![],
+			empty_dirs: vec![],
 			replace: HashMap::new(),
 			conflicts: vec![],
 		};
@@ -52,13 +54,35 @@ impl Addition {
 			let parent = root
 				.parent()
 				.ok_or_else(|| Error::Format("Choose files or folders below the drive root".into()))?;
-			for item in walkdir::WalkDir::new(root).follow_root_links(false).sort_by_file_name() {
+			let mut pending = vec![root.clone()];
+			while let Some(path) = pending.pop() {
 				progress.check()?;
-				let item = item.map_err(|e| Error::Io(e.into()))?;
-				if !item.file_type().is_file() || item.file_name() == manifest::FILE_NAME {
+				let metadata = fs::symlink_metadata(&path)?;
+				if metadata.is_symlink() {
 					continue;
 				}
-				let path = item.into_path();
+				#[cfg(windows)]
+				{
+					use std::os::windows::fs::MetadataExt;
+					// Junctions and other reparse points can lead outside the selected tree.
+					if metadata.file_attributes() & 0x400 != 0 {
+						continue;
+					}
+				}
+				if metadata.is_dir() {
+					let mut children = Vec::new();
+					for child in fs::read_dir(&path)? {
+						progress.check()?;
+						children.push(child?.path());
+					}
+					if !children.is_empty() {
+						children.sort_unstable();
+						pending.extend(children.into_iter().rev());
+						continue;
+					}
+				} else if !metadata.is_file() || path.file_name().is_some_and(|n| n == manifest::FILE_NAME) {
+					continue;
+				}
 				let source = path.canonicalize()?;
 				if source == target || source == temp {
 					return Err(Error::Format(
@@ -68,8 +92,14 @@ impl Addition {
 				let mut name = prefix.clone();
 				name.extend(names::path_name(path.strip_prefix(parent).unwrap())?);
 				names::entry_path(Path::new(""), &name)?;
-				let key = names::lookup_key(&name);
-				if dirs.contains(&key) || !seen.insert(key.clone()) {
+				let mut key = names::lookup_key(&name);
+				if metadata.is_dir() {
+					if dirs.contains(&key) {
+						continue;
+					}
+					name.push(b'/');
+					key.push(b'/');
+				} else if dirs.contains(&key) || !seen.insert(key.clone()) {
 					return Err(Error::Format(format!(
 						"{}: conflicting destination",
 						names::to_text(&name)
@@ -84,7 +114,11 @@ impl Addition {
 						dirs.insert(dir.to_vec());
 					}
 				}
-				let size = path.metadata()?.len();
+				if metadata.is_dir() {
+					plan.empty_dirs.push(name);
+					continue;
+				}
+				let size = metadata.len();
 				if size > u32::MAX as u64 {
 					return Err(Error::Format(format!("{}: larger than 4 GiB", path.display())));
 				}
@@ -104,8 +138,8 @@ impl Addition {
 				}
 			}
 		}
-		if plan.new.is_empty() && plan.replace.is_empty() {
-			return Err(Error::Format("No files to add".into()));
+		if plan.new_count() == 0 && plan.replace.is_empty() {
+			return Err(Error::Format("No new files or empty folders to add".into()));
 		}
 		Ok(plan)
 	}
@@ -115,43 +149,44 @@ impl Addition {
 	}
 
 	pub fn new_count(&self) -> usize {
-		self.new.len()
+		self.new.len() + self.empty_dirs.len()
 	}
 
 	pub fn apply(mut self, replace: bool, progress: &Progress) -> Result<usize> {
 		if !replace {
 			self.replace.clear();
 		}
-		let count = self.new.len() + self.replace.len();
+		let new_count = self.new_count();
+		let count = new_count + self.replace.len();
 		if count == 0 {
 			return Ok(0);
 		}
 		progress.check()?;
 		let path = &self.path;
-		let reader = PakReader::open(path)?;
-		let flavor = reader.flavor();
-		if reader
-			.entries()
-			.iter()
-			.map(|e| (&e.name, e.crc))
-			.ne(self.snapshot.iter().map(|(name, crc)| (name, *crc)))
-		{
-			return Err(Error::Format(
-				"Archive changed. Drop the files again to review conflicts.".into(),
-			));
-		}
-		let entries = reader.entries();
-		let bytes = entries
-			.iter()
-			.enumerate()
-			.map(|(i, e)| self.replace.get(&i).map_or(u64::from(e.compressed_size), |f| f.size))
-			.sum::<u64>();
-		progress.add_total(
-			(entries.len() + self.new.len()) as u64,
-			bytes + self.new.iter().map(|f| f.size).sum::<u64>(),
-		);
-		let mut codec = Codec::new(9);
+		let flavor = PakReader::open(path)?.flavor();
 		write_archive(path, flavor, move |writer| {
+			let reader = PakReader::open(path)?;
+			if reader
+				.entries()
+				.iter()
+				.map(|e| (&e.name, e.crc))
+				.ne(self.snapshot.iter().map(|(name, crc)| (name, *crc)))
+			{
+				return Err(Error::Format(
+					"Archive changed. Drop the files again to review conflicts.".into(),
+				));
+			}
+			let entries = reader.entries();
+			let bytes = entries
+				.iter()
+				.enumerate()
+				.map(|(i, e)| self.replace.get(&i).map_or(u64::from(e.compressed_size), |f| f.size))
+				.sum::<u64>();
+			progress.add_total(
+				(entries.len() + new_count) as u64,
+				bytes + self.new.iter().map(|f| f.size).sum::<u64>(),
+			);
+			let mut codec = Codec::new(9);
 			for (i, e) in reader.entries().iter().enumerate() {
 				progress.check()?;
 				if let Some(file) = self.replace.get(&i) {
@@ -164,6 +199,11 @@ impl Addition {
 			for file in self.new {
 				progress.check()?;
 				file.write(writer, &file.name, None, &mut codec, progress)?;
+			}
+			for dir in self.empty_dirs {
+				progress.check()?;
+				Prepared::empty().write(writer, &dir, crate::pak::dos_now())?;
+				progress.advance(1, 0);
 			}
 			progress.check()?;
 			keep_backup(path)
@@ -305,6 +345,75 @@ mod tests {
 		fs::write(&paths[2], b"<broken></other>")?;
 		assert!(apply().is_err());
 		assert_eq!(fs::read(&path)?, before);
+		fs::remove_dir_all(dir)?;
+		Ok(())
+	}
+
+	#[test]
+	fn an_empty_folder_survives_add_and_extract() -> Result<()> {
+		let dir = std::env::temp_dir().join(format!("aionpak-empty-{}", std::process::id()));
+		let path = dir.join("test.pak");
+		let root = dir.join("Tree");
+		fs::create_dir_all(root.join("Empty"))?;
+		write_archive(&path, Flavor::Aion, |w| {
+			Prepared::empty().write(w, b"file", DosTime::default())
+		})?;
+		let progress = Progress::default();
+		let plan = |folder| Addition::plan(&path, folder, std::slice::from_ref(&root), &progress);
+		assert!(plan("file").is_err());
+		let drop = plan("Data")?;
+		assert_eq!(drop.new_count(), 1);
+		assert_eq!(drop.apply(false, &progress)?, 1);
+		assert!(plan("Data").is_err());
+		let out = dir.join("out");
+		let opts = ExtractOptions {
+			decode: None,
+			filter: None,
+			force: false,
+		};
+		extract(&PakReader::open(&path)?, "test", &out, &opts, &progress)?;
+		assert!(out.join("Data/Tree/Empty").is_dir());
+		fs::remove_dir_all(dir)?;
+		Ok(())
+	}
+
+	#[cfg(any(unix, windows))]
+	#[test]
+	fn a_dropped_link_cannot_import_an_external_tree() -> Result<()> {
+		let dir = std::env::temp_dir().join(format!("aionpak-links-{}", std::process::id()));
+		let path = dir.join("test.pak");
+		let root = dir.join("Tree");
+		let outside = dir.join("Outside");
+		let link = root.join("Link");
+		fs::create_dir_all(&root)?;
+		fs::create_dir_all(&outside)?;
+		fs::write(outside.join("hidden.txt"), b"outside")?;
+		fs::write(root.join("inside.txt"), b"inside")?;
+		#[cfg(unix)]
+		std::os::unix::fs::symlink(&outside, &link)?;
+		#[cfg(windows)]
+		{
+			// A junction works even when Windows denies unprivileged symlink creation.
+			let result = std::process::Command::new("powershell.exe")
+				.args([
+					"-NoProfile",
+					"-NonInteractive",
+					"-Command",
+					"New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop",
+				])
+				.env("TEST_LINK", &link)
+				.env("TEST_TARGET", &outside)
+				.output()?;
+			assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+		}
+		write_archive(&path, Flavor::Aion, |w| {
+			Prepared::empty().write(w, b"file", DosTime::default())
+		})?;
+		let progress = Progress::default();
+		assert!(Addition::plan(&path, "", &[link], &progress).is_err());
+		let plan = Addition::plan(&path, "", &[root], &progress)?;
+		assert_eq!(plan.new_count(), 1);
+		assert_eq!(plan.new[0].name, b"Tree/inside.txt");
 		fs::remove_dir_all(dir)?;
 		Ok(())
 	}

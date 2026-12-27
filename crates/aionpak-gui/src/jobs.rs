@@ -610,6 +610,6 @@ pub fn add_files(plan: ops::Addition, replace: bool, open: std::sync::Weak<PakRe
 	spawn(JobKind::Add, "adding files to archive", None, move |progress| {
 		wait_for_reader(Some(open), &progress)?;
 		let count = plan.apply(replace, &progress)?;
-		Ok(format!("{count} files written to archive"))
+		Ok(format!("{count} entries written to archive"))
 	})
 }
