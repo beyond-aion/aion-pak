@@ -55,7 +55,8 @@ session).
 
 With an archive open in **Browse**, drop files onto the window to add them to the current archive folder.
 For a folder or another `.pak`, choose **Open** to browse it or **Add to archive** to include it. Folders keep their
-names and subfolders. Files are stored as supplied, including XML and nested archives. **Replace** overwrites
+names and subfolders. New files are stored as supplied. Replacing XML or HTML restores the original archive
+format just like saving from the editor. A conversion error cancels the entire update. **Replace** overwrites
 the listed entries, **Skip** adds only new files, and **Cancel** leaves the archive untouched. The first
 `.pak.bak` backup is kept.
 

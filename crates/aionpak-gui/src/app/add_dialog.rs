@@ -135,7 +135,7 @@ impl Shell {
 					}
 					ui.label(theme::note(
 						pal,
-						"Files are stored as supplied. The first backup is kept as .pak.bak.",
+						"Replaced XML and HTML keep their archive format. New files are stored as supplied. The first backup is kept as .pak.bak.",
 					));
 					if self.busy() {
 						ui.label("Wait for the current job to finish.");

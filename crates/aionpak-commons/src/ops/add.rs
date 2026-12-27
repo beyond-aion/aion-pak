@@ -155,7 +155,7 @@ impl Addition {
 			for (i, e) in reader.entries().iter().enumerate() {
 				progress.check()?;
 				if let Some(file) = self.replace.get(&i) {
-					file.write(writer, &e.name, &mut codec, progress)?;
+					file.write(writer, &e.name, Some((&reader, e)), &mut codec, progress)?;
 				} else {
 					Prepared::copy(&reader, e)?.write(writer, &e.name, e.time)?;
 					progress.advance(1, u64::from(e.compressed_size));
@@ -163,7 +163,7 @@ impl Addition {
 			}
 			for file in self.new {
 				progress.check()?;
-				file.write(writer, &file.name, &mut codec, progress)?;
+				file.write(writer, &file.name, None, &mut codec, progress)?;
 			}
 			progress.check()?;
 			keep_backup(path)
@@ -173,19 +173,125 @@ impl Addition {
 }
 
 impl File {
-	fn write(&self, writer: &mut FileWriter, name: &[u8], codec: &mut Codec, progress: &Progress) -> Result<()> {
+	fn write(
+		&self,
+		writer: &mut FileWriter,
+		name: &[u8],
+		original: Option<(&PakReader, &Entry)>,
+		codec: &mut Codec,
+		progress: &Progress,
+	) -> Result<()> {
 		let label = names::to_text(name);
 		progress.set_current(&label);
-		let bytes = fs::read(&self.path).map_err(|e| Error::Format(format!("{}: {e}", self.path.display())))?;
+		let mut bytes = fs::read(&self.path).map_err(|e| Error::Format(format!("{}: {e}", self.path.display())))?;
+		if let Some((reader, entry)) = original
+			&& xml::is_xml_name(&label)
+		{
+			let old = reader.read(entry, codec)?;
+			if old != bytes {
+				let source = self.path.file_name().unwrap().to_string_lossy();
+				let encoded =
+					replacement(&old, &label, &bytes, &source).map_err(|e| Error::Format(format!("{label}: {e}")))?;
+				if encoded.converted {
+					progress.warn(format!("{label}: stored UTF-8 text as UTF-16 for the client"));
+				}
+				bytes = encoded.data;
+			}
+		}
 		Prepared::compress(bytes, codec, &label)?.write(writer, name, crate::pak::dos_now())?;
 		progress.advance(1, self.size);
 		Ok(())
 	}
 }
 
+fn replacement(old: &[u8], name: &str, data: &[u8], source: &str) -> Result<xml::Encoded> {
+	let form = xml::detect(old);
+	if form == Form::Compiled {
+		// An already compiled replacement needs no round trip through text.
+		if xml::detect(data) == Form::Compiled {
+			xml::decode_view(data, source, Encoding::Utf8)?;
+			return xml::encode(data, form, name);
+		}
+		return xml::encode(data, form, source);
+	}
+	let original = xml::decode_view(old, name, Encoding::Utf8)?;
+	let incoming = xml::decode_view(data, source, Encoding::Utf8)?;
+	// Some client files use XML fragments. Require a full document only if the previous one was valid.
+	if !xml::is_html_name(name) && xml::encode(&original.text, Form::Compiled, "check.xml").is_ok() {
+		xml::encode(&incoming.text, Form::Compiled, "check.xml")?;
+	}
+	xml::restore(&incoming.text, form, original.utf8.as_ref(), name, true)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn encoded_sources_are_not_wrapped_twice() -> Result<()> {
+		let name = "items.xml";
+		let compiled = xml::encode(b"<old/>", Form::Compiled, name)?.data;
+		let new = xml::encode(b"<new/>", Form::Compiled, name)?.data;
+		assert_eq!(replacement(&compiled, name, &new, name)?.data, new);
+		let encrypted = xml::encode(b"<new/>", Form::Encrypted, name)?.data;
+		let converted = replacement(&compiled, name, &encrypted, name)?.data;
+		assert_eq!(converted, new);
+
+		let page = "quest.html";
+		let old = xml::encode(b"<br>old", Form::Encrypted, page)?.data;
+		let input = xml::encode(b"<br>new", Form::Encrypted, page)?.data;
+		let encoded = replacement(&old, page, &input, page)?.data;
+		assert_eq!(xml::detect(&encoded), Form::Encrypted);
+		assert_eq!(xml::decode(&encoded, page, Encoding::Utf8)?.text, b"<br>new");
+		Ok(())
+	}
+
+	#[test]
+	fn replacements_restore_the_archive_form_and_reject_broken_xml() -> Result<()> {
+		let dir = std::env::temp_dir().join(format!("aionpak-drop-xml-{}", std::process::id()));
+		fs::create_dir_all(&dir)?;
+		let path = dir.join("test.pak");
+		let progress = Progress::default();
+		let forms = [Form::Compiled, Form::Encrypted, Form::Utf16, Form::Text];
+		let mut paths = Vec::new();
+		write_archive(&path, Flavor::Aion, |writer| {
+			for form in forms {
+				let name = format!("items-{form:?}.xml");
+				let stored = xml::encode(b"<old/>", form, &name)?.data;
+				Prepared::compress(stored, &mut Codec::new(1), &name)?.write(
+					writer,
+					name.as_bytes(),
+					DosTime::default(),
+				)?;
+				let source = dir.join(name);
+				fs::write(&source, b"<new/>")?;
+				paths.push(source);
+			}
+			Ok(())
+		})?;
+		let new = dir.join("added.xml");
+		fs::write(&new, b"<added/>")?;
+		paths.push(new);
+		let apply = || Addition::plan(&path, "", &paths, &progress)?.apply(true, &progress);
+		assert_eq!(apply()?, 5);
+		let reader = PakReader::open(&path)?;
+		let mut codec = Codec::new(1);
+		for (entry, form) in reader.entries().iter().zip(forms) {
+			let bytes = reader.read(entry, &mut codec)?;
+			assert_eq!(xml::detect(&bytes), form);
+			let decoded = xml::decode(&bytes, &entry.name_lossy(), Encoding::Utf8)?;
+			assert!(String::from_utf8_lossy(&decoded.text).contains("<new"));
+		}
+		assert_eq!(reader.read(&reader.entries()[4], &mut codec)?, b"<added/>");
+		drop(reader);
+		let before = fs::read(&path)?;
+		fs::write(&paths[0], b"<another/>")?;
+		fs::write(&paths[2], b"<broken></other>")?;
+		assert!(apply().is_err());
+		assert_eq!(fs::read(&path)?, before);
+		fs::remove_dir_all(dir)?;
+		Ok(())
+	}
 
 	#[test]
 	fn a_drop_is_one_update_with_a_single_original_backup() -> Result<()> {
