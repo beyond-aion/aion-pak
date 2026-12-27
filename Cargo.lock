@@ -68,6 +68,7 @@ dependencies = [
  "regex",
  "regex-syntax",
  "rustc-hash 2.1.5",
+ "same-file",
  "thiserror 2.0.24",
  "walkdir",
 ]
