@@ -184,7 +184,7 @@ impl Shell {
 			(Action::Write(replace), State::Ready(plan)) if replace || plan.new_count() != 0 => {
 				let open = Arc::downgrade(&self.archive.as_ref().unwrap().reader);
 				self.adding = Some((dialog.archive.clone(), self.folder_key.clone()));
-				self.close_archive();
+				self.release_archive();
 				self.start_job(jobs::add_files(plan, replace, open));
 			}
 			_ => {}
@@ -192,18 +192,15 @@ impl Shell {
 	}
 
 	pub(super) fn add_finished(&mut self, ctx: &egui::Context, failed: bool) {
-		let Some((path, key)) = self.adding.take() else { return };
 		if failed {
 			self.log_open = true;
 		}
+		let Some((path, key)) = self.adding.take() else { return };
 		self.contents.clear();
 		if let Some(folder) = &mut self.folder {
 			folder.archive_changed(&path);
 		}
-		if self.loading.is_none()
-			&& self.archive.as_ref().is_none_or(|a| a.path == path)
-			&& self.section == Section::Browse
-		{
+		if self.loading.is_none() && self.archive.as_ref().is_none_or(|a| a.path == path) {
 			self.open_archive(ctx, path, None);
 			self.loading.as_mut().unwrap().folder = Some(key);
 		}

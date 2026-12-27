@@ -925,7 +925,7 @@ fn search_keeps_one_limit_across_archive_batches() {
 }
 
 #[test]
-fn adding_a_file_reopens_the_same_folder() {
+fn adding_a_file_restores_the_folder_without_switching_tabs() {
 	let ctx = egui::Context::default();
 	let mut shell = Shell::new(&ctx, Settings { reopen: false, ..Settings::default() }, None);
 	let path = fixture("drop-commit", &[("Data/one", b"1")]);
@@ -936,6 +936,8 @@ fn adding_a_file_reopens_the_same_folder() {
 	fs::write(&source, b"added").unwrap();
 	shell.section = Section::Browse;
 	shell.archive = Some(browse::load(&path).unwrap());
+	shell.folder = Some(FolderView::open(&ctx, dir.clone(), None));
+	shell.settings.last_archive = Some(path.clone());
 	shell.set_folder("data/".into());
 	shell.take_dropped(&ctx, vec![source.clone()]);
 	let deadline = Instant::now() + Duration::from_secs(10);
@@ -962,11 +964,16 @@ fn adding_a_file_reopens_the_same_folder() {
 		});
 		std::thread::sleep(Duration::from_millis(5));
 	}
+	assert!(shell.busy());
+	assert_eq!(shell.settings.last_archive.as_ref(), Some(&path));
+	shell.section = Section::Search;
 	while shell.busy() || shell.loading.is_some() {
 		assert!(Instant::now() < deadline);
 		shell.poll(&ctx);
 		std::thread::sleep(Duration::from_millis(5));
 	}
+	assert!(shell.section == Section::Search);
+	assert_eq!(shell.settings.last_archive.as_ref(), Some(&path));
 	assert_eq!(shell.folder_key, "data/");
 	let archive = shell.archive.as_ref().unwrap();
 	assert_eq!(archive.rows[1].name, format!("Data/{name}"));
@@ -977,4 +984,17 @@ fn adding_a_file_reopens_the_same_folder() {
 	fs::remove_dir(dir).unwrap();
 	fs::remove_file(path.with_extension("pak.bak")).unwrap();
 	fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn finishing_an_add_does_not_override_a_new_location() {
+	let ctx = egui::Context::default();
+	let mut shell = Shell::new(&ctx, Settings { reopen: false, ..Settings::default() }, None);
+	let path = PathBuf::from("old.pak");
+	shell.settings.last_archive = Some(path.clone());
+	shell.adding = Some((path, "data/".into()));
+	shell.close_archive();
+	shell.add_finished(&ctx, false);
+	assert!(shell.loading.is_none());
+	assert!(shell.settings.last_archive.is_none());
 }

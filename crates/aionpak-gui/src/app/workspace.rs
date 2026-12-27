@@ -564,10 +564,12 @@ impl Shell {
 		{
 			folder.select_all_shown();
 		}
+		let mut navigated = false;
 		if let Some(dir) = folder.breadcrumb(ui, pal) {
 			self.resolving.clear();
 			self.loading = None;
 			folder.enter(ui.ctx(), dir);
+			navigated = true;
 		}
 		ui.add_space(4.0);
 		let full = ui.available_rect_before_wrap();
@@ -591,6 +593,7 @@ impl Shell {
 					self.resolving.clear();
 					self.loading = None;
 					folder.enter(ui.ctx(), dir);
+					navigated = true;
 				}
 				FolderAction::Open(path) => *action = WorkspaceAction::OpenInFolder(path, None),
 				FolderAction::Pick { path, ctrl, shift } => folder.select(path, ctrl, shift),
@@ -625,6 +628,9 @@ impl Shell {
 			}
 		} else {
 			self.contents.clear();
+		}
+		if navigated {
+			self.forget_archive();
 		}
 		ui.advance_cursor_after_rect(full);
 	}

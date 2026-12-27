@@ -493,7 +493,7 @@ impl Shell {
 		self.open_error = None;
 	}
 
-	fn close_archive(&mut self) {
+	fn release_archive(&mut self) {
 		self.stop_form_scan();
 		self.archive = None;
 		self.contents.clear();
@@ -503,6 +503,15 @@ impl Shell {
 		self.folder_key.clear();
 		self.folder_names.clear();
 		self.items = Vec::new();
+	}
+
+	fn close_archive(&mut self) {
+		self.release_archive();
+		self.forget_archive();
+	}
+
+	fn forget_archive(&mut self) {
+		self.adding = None;
 		if self.settings.last_archive.take().is_some() {
 			self.save_settings();
 		}
@@ -782,7 +791,11 @@ impl Shell {
 			let back = self.reload.take();
 			match result {
 				Ok(mut archive) => {
-					self.close_archive();
+					if folder.is_some() {
+						self.release_archive();
+					} else {
+						self.close_archive();
+					}
 					self.form_scan = Some(jobs::scan_forms(
 						ctx.clone(),
 						Arc::clone(&archive.reader),
