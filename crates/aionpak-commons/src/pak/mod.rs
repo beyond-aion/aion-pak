@@ -78,7 +78,7 @@ pub struct Entry {
 
 impl Entry {
 	pub fn name_lossy(&self) -> Cow<'_, str> {
-		String::from_utf8_lossy(&self.name)
+		crate::names::decode(&self.name)
 	}
 
 	pub fn is_dir(&self) -> bool {

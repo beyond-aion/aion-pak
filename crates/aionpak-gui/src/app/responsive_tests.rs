@@ -929,7 +929,10 @@ fn adding_a_file_reopens_the_same_folder() {
 	let ctx = egui::Context::default();
 	let mut shell = Shell::new(&ctx, Settings { reopen: false, ..Settings::default() }, None);
 	let path = fixture("drop-commit", &[("Data/one", b"1")]);
-	let source = path.with_extension("txt");
+	let dir = path.with_extension("drop");
+	fs::create_dir_all(&dir).unwrap();
+	let name = "Текстовый документ.txt";
+	let source = dir.join(name);
 	fs::write(&source, b"added").unwrap();
 	shell.section = Section::Browse;
 	shell.archive = Some(browse::load(&path).unwrap());
@@ -965,9 +968,13 @@ fn adding_a_file_reopens_the_same_folder() {
 		std::thread::sleep(Duration::from_millis(5));
 	}
 	assert_eq!(shell.folder_key, "data/");
-	assert_eq!(shell.archive.as_ref().unwrap().rows[1].name, format!("Data/{}", source.file_name().unwrap().to_string_lossy()));
+	let archive = shell.archive.as_ref().unwrap();
+	assert_eq!(archive.rows[1].name, format!("Data/{name}"));
+	assert_eq!(browse::filter(&archive.rows, "документ"), vec![1]);
+	assert_eq!(dnd::relative(&archive.reader.entries()[1].name, 1).as_deref(), Some(Path::new(name)));
 	drop(shell);
 	fs::remove_file(source).unwrap();
+	fs::remove_dir(dir).unwrap();
 	fs::remove_file(path.with_extension("pak.bak")).unwrap();
 	fs::remove_file(path).unwrap();
 }

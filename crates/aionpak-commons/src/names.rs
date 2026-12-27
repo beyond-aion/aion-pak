@@ -2,13 +2,15 @@
 
 use crate::error::{Result, format_err};
 use encoding_rs::EUC_KR;
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
+pub(crate) fn decode(name: &[u8]) -> Cow<'_, str> {
+	EUC_KR.decode_without_bom_handling(name).0
+}
+
 pub fn to_text(name: &[u8]) -> String {
-	if name.is_ascii() {
-		return String::from_utf8_lossy(name).into_owned();
-	}
-	EUC_KR.decode_without_bom_handling(name).0.into_owned()
+	decode(name).into_owned()
 }
 
 pub fn from_text(text: &str) -> Result<Vec<u8>> {
