@@ -227,8 +227,18 @@ impl File {
 		if let Some((reader, entry)) = original
 			&& xml::is_xml_name(&label)
 		{
-			let old = reader.read(entry, codec)?;
-			if old != bytes {
+			let old = match reader.read(entry, codec) {
+				Ok(old) => Some(old),
+				// Replacing a damaged entry is how it gets repaired; its format is lost with it.
+				Err(Error::Format(e)) => {
+					progress.warn(format!("{e}; the damaged file was replaced with the new one as supplied"));
+					None
+				}
+				Err(e) => return Err(e),
+			};
+			if let Some(old) = old
+				&& old != bytes
+			{
 				let source = self.path.file_name().unwrap().to_string_lossy();
 				let encoded =
 					replacement(&old, &label, &bytes, &source).map_err(|e| Error::Format(format!("{label}: {e}")))?;
@@ -340,6 +350,28 @@ mod tests {
 		fs::write(&paths[2], b"<broken></other>")?;
 		assert!(apply().is_err());
 		assert_eq!(fs::read(&path)?, before);
+		fs::remove_dir_all(dir)?;
+		Ok(())
+	}
+
+	#[test]
+	fn a_damaged_entry_can_be_replaced() -> Result<()> {
+		let dir = std::env::temp_dir().join(format!("aionpak-damaged-{}", std::process::id()));
+		fs::create_dir_all(&dir)?;
+		let path = dir.join("test.pak");
+		write_archive(&path, Flavor::Aion, |w| {
+			let mut entry = Prepared::compress(b"<old/>".to_vec(), &mut Codec::new(1), "a.xml")?;
+			entry.crc ^= 1;
+			entry.write(w, b"a.xml", DosTime::default())
+		})?;
+		let source = dir.join("a.xml");
+		fs::write(&source, b"<new/>")?;
+		let progress = Progress::default();
+		assert_eq!(Addition::plan(&path, "", &[source], &progress)?.apply(true, &progress)?, 1);
+		let reader = PakReader::open(&path)?;
+		assert_eq!(reader.read(&reader.entries()[0], &mut Codec::new(1))?, b"<new/>");
+		assert_eq!(progress.problems_from(0).len(), 1);
+		drop(reader);
 		fs::remove_dir_all(dir)?;
 		Ok(())
 	}

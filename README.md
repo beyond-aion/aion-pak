@@ -57,7 +57,8 @@ With an archive open in **Browse**, drop files onto the window to add them to th
 For a folder or another `.pak`, choose **Open** to browse it or **Add to archive** to include it. Folders keep their
 names and subfolders, including empty folders. Symbolic links and Windows junctions are skipped.
 New files are stored as supplied. Replacing XML or HTML restores the original archive
-format just like saving from the editor. A conversion error cancels the entire update. **Replace** overwrites
+format just like saving from the editor. A conversion error cancels the entire update; a damaged
+entry is replaced with the new file as supplied. **Replace** overwrites
 the listed entries, **Skip** adds only new files, and **Cancel** leaves the archive untouched. The first
 `.pak.bak` backup is kept.
 
