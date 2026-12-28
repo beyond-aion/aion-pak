@@ -374,7 +374,6 @@ pub(crate) type FileWriter = PakWriter<BufWriter<fs::File>>;
 struct ArchiveLock {
 	path: PathBuf,
 	handle: same_file::Handle,
-	created: bool,
 }
 
 impl ArchiveLock {
@@ -382,13 +381,8 @@ impl ArchiveLock {
 		let mut name = archive.as_os_str().to_owned();
 		name.push(".aionpak.lock");
 		let path = PathBuf::from(name);
-		let (file, created) = match fs::File::create_new(&path) {
-			Ok(file) => (file, true),
-			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-				(fs::OpenOptions::new().read(true).write(true).open(&path)?, false)
-			}
-			Err(e) => return Err(e.into()),
-		};
+		// A lock file left by a killed run is not locked any more, and is taken over.
+		let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
 		let busy = || Error::Format(format!("{} is already being written", archive.display()));
 		match file.try_lock() {
 			Ok(()) => {}
@@ -400,34 +394,35 @@ impl ArchiveLock {
 		if same_file::Handle::from_path(&path)? != handle {
 			return Err(busy());
 		}
-		Ok(Self { path, handle, created })
+		Ok(Self { path, handle })
 	}
 }
 
 impl Drop for ArchiveLock {
 	fn drop(&mut self) {
-		if self.created && same_file::Handle::from_path(&self.path).is_ok_and(|h| h == self.handle) {
+		if same_file::Handle::from_path(&self.path).is_ok_and(|h| h == self.handle) {
 			let _ = fs::remove_file(&self.path);
 		}
 	}
 }
 
-/// Keep the temporary file on the same volume for an atomic rename. Never reuse another run's output.
+/// Where an archive is written before it is moved into place: next to it, for an atomic rename.
+fn temp_path(archive: &Path) -> PathBuf {
+	let mut name = archive.as_os_str().to_owned();
+	name.push(".aionpak.tmp");
+	PathBuf::from(name)
+}
+
+/// Writes an archive next to `path` and moves it into place, so a failure leaves the old archive untouched.
+/// The lock makes the temporary name safe to reuse, so what a killed run left is overwritten.
 pub(crate) fn write_archive(
 	path: &Path,
 	flavor: Flavor,
 	fill: impl FnOnce(&mut FileWriter) -> Result<()>,
 ) -> Result<()> {
 	let _lock = ArchiveLock::acquire(path)?;
-	let mut attempt = 0u64;
-	let (tmp, file) = loop {
-		let tmp = path.with_extension(format!("pak.{}.{attempt}.tmp", std::process::id()));
-		match fs::File::create_new(&tmp) {
-			Ok(file) => break (tmp, file),
-			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
-			Err(e) => return Err(e.into()),
-		}
-	};
+	let tmp = temp_path(path);
+	let file = fs::File::create(&tmp)?;
 	let result = (|| {
 		let mut w = PakWriter::new(BufWriter::with_capacity(1 << 20, file), flavor);
 		fill(&mut w)?;
@@ -941,32 +936,28 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn stale_output_is_preserved_and_parallel_writers_are_excluded() -> Result<()> {
+	fn stale_output_is_cleaned_up_and_parallel_writers_are_excluded() -> Result<()> {
 		let dir = std::env::temp_dir().join(format!("aionpak-lock-{}", std::process::id()));
 		fs::create_dir_all(&dir)?;
 		let path = dir.join("test.pak");
-		let stale = dir.join("test.pak.tmp");
-		let collision = path.with_extension(format!("pak.{}.0.tmp", std::process::id()));
-		for file in [&stale, &collision] {
-			fs::write(file, b"preserve")?;
-		}
+		let foreign = dir.join("test.pak.tmp");
+		fs::write(&foreign, b"preserve")?;
+		let tmp = temp_path(&path);
+		let lock = dir.join("test.pak.aionpak.lock");
+		fs::write(&tmp, vec![b'x'; 4096])?;
+		fs::write(&lock, b"")?;
 		write_archive(&path, Flavor::Aion, |writer| {
 			let second = write_archive(&path, Flavor::Aion, |_| panic!("concurrent write"));
 			assert!(matches!(second, Err(Error::Format(msg)) if msg.contains("already being written")));
 			Prepared::empty().write(writer, b"one", DosTime::default())
 		})?;
-		let lock = dir.join("test.pak.aionpak.lock");
-		assert!(!lock.exists());
-		fs::write(&lock, b"stale lock")?;
+		assert!(!lock.exists() && !tmp.exists());
 		replace_entry(&path, 0, "one", 0, b"new".to_vec(), &Progress::default())?;
-		assert_eq!(fs::read(&lock)?, b"stale lock");
 		let before = fs::read(&path)?;
 		assert!(write_archive(&path, Flavor::Aion, |_| Err(Error::Cancelled)).is_err());
 		assert_eq!(fs::read(&path)?, before);
-		assert!(!path.with_extension(format!("pak.{}.1.tmp", std::process::id())).exists());
-		for file in [&stale, &collision] {
-			assert_eq!(fs::read(file)?, b"preserve");
-		}
+		assert!(!lock.exists() && !tmp.exists());
+		assert_eq!(fs::read(&foreign)?, b"preserve");
 		fs::remove_dir_all(dir)?;
 		Ok(())
 	}
@@ -1017,7 +1008,7 @@ mod tests {
 		assert_eq!(read, expected.map(|(name, data)| (name.to_owned(), data.to_vec())));
 		drop(reader);
 		assert_eq!(fs::read(dir.join("test.pak.bak")).unwrap(), original);
-		assert!(!dir.join("test.pak.tmp").exists());
+		assert!(!temp_path(&dir.join("test.pak")).exists());
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

@@ -45,7 +45,7 @@ impl Addition {
 		};
 		let mut seen = HashSet::new();
 		let target = path.canonicalize()?;
-		let temp = target.with_extension("pak.tmp");
+		let temp = temp_path(path).canonicalize().ok();
 		let mut prefix = names::from_text(folder)?;
 		if !prefix.is_empty() {
 			prefix.push(b'/');
@@ -84,7 +84,7 @@ impl Addition {
 					continue;
 				}
 				let source = path.canonicalize()?;
-				if source == target || source == temp {
+				if source == target || temp.as_ref() == Some(&source) {
 					return Err(Error::Format(
 						"The selection includes the destination archive or its temporary file".into(),
 					));
@@ -464,7 +464,7 @@ mod tests {
 		fs::remove_file(&old)?;
 		assert!(missing.apply(true, &progress).is_err());
 		assert_eq!(fs::read(&path)?, before);
-		assert!(!path.with_extension("pak.tmp").exists());
+		assert!(!temp_path(&path).exists());
 		let cancelled = plan(&[dir.join("Sub")])?;
 		progress.cancel();
 		assert!(matches!(cancelled.apply(true, &progress), Err(Error::Cancelled)));
